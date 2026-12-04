@@ -7,7 +7,7 @@
 # or more guest base images into HYPEROS_DATA before finishing.
 set -euo pipefail
 
-REPO_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+REPO_DIR="$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)"
 IMAGE="output/images/hyperos.img"
 TARGET=""
 GUEST_DIRS=()

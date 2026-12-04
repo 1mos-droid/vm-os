@@ -650,6 +650,11 @@ impl MockShellVmmBridge {
                 requirement: "host shall always satisfy largest_capture_bytes <= 268435456".into(),
                 state: "ok".into(),
             },
+            AssuranceMonitorSummary {
+                id: "HYP004".into(),
+                requirement: "host shall always satisfy crosvm_root_processes = 0".into(),
+                state: "ok".into(),
+            },
         ];
         Self {
             vms,

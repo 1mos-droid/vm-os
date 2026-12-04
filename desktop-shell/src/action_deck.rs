@@ -1,5 +1,6 @@
 //! `Super`-key Action Deck state: instant search, one-click environment launchers, and quick hardware toggles.
 
+use crate::apps::AppManifest;
 use crate::vmm_bridge::{EnvironmentPreset, VmSummary};
 
 /// A searchable entry displayed in the Action Deck results list.
@@ -63,6 +64,15 @@ impl ActionDeckState {
 
     /// Filter instant presets, active VMs, and host tools by case-insensitive substring match.
     pub fn filtered_entries(&self, active_vms: &[VmSummary]) -> Vec<DeckEntry> {
+        self.filtered_entries_with_apps(active_vms, &[])
+    }
+
+    /// Filter instant presets, declarative app manifests, active VMs, and host tools.
+    pub fn filtered_entries_with_apps(
+        &self,
+        active_vms: &[VmSummary],
+        apps: &[AppManifest],
+    ) -> Vec<DeckEntry> {
         let q = self.query.trim().to_ascii_lowercase();
         let mut results = Vec::new();
 
@@ -78,6 +88,23 @@ impl ActionDeckState {
                     subtitle: preset.subtitle().to_string(),
                     category: "Instant Space",
                     accent_hex: preset.accent_hex().to_string(),
+                });
+            }
+        }
+
+        for app in apps {
+            let matches = q.is_empty()
+                || app.display_name.to_ascii_lowercase().contains(&q)
+                || app.app_id.to_ascii_lowercase().contains(&q)
+                || app.base_image_id.to_ascii_lowercase().contains(&q)
+                || app.network_mode.to_ascii_lowercase().contains(&q);
+            if matches {
+                results.push(DeckEntry {
+                    id: format!("app-manifest:{}", app.app_id),
+                    title: app.display_name.clone(),
+                    subtitle: app.subtitle(),
+                    category: "App Manifest",
+                    accent_hex: app.accent_hex().to_string(),
                 });
             }
         }

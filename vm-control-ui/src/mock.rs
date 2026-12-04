@@ -127,6 +127,11 @@ impl MockVmmBackend {
                     .to_string(),
                 state: "ok".to_string(),
             },
+            AssuranceMonitor {
+                id: "HYP004".to_string(),
+                requirement: "host shall always satisfy crosvm_root_processes = 0".to_string(),
+                state: "ok".to_string(),
+            },
         ];
 
         Self {

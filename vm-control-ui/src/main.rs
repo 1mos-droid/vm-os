@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
+use vm_control_ui::apps::{discover_apps, merge_app_manifest_templates, APPS_DIR};
 use vm_control_ui::client::{UnixSocketClient, VmmBackend};
 use vm_control_ui::metrics::read_host_metrics;
 use vm_control_ui::mock::MockVmmBackend;
@@ -31,6 +32,7 @@ struct CliConfig {
     mock: bool,
     socket_path: PathBuf,
     base_images_dir: PathBuf,
+    apps_dir: PathBuf,
     theme: Option<PathBuf>,
 }
 
@@ -40,6 +42,7 @@ impl Default for CliConfig {
             mock: false,
             socket_path: PathBuf::from(DEFAULT_SOCKET_PATH),
             base_images_dir: PathBuf::from(BASE_IMAGES_DIR),
+            apps_dir: PathBuf::from(APPS_DIR),
             theme: None,
         }
     }
@@ -93,6 +96,12 @@ fn parse_args() -> Result<Option<CliConfig>, String> {
                 })?;
                 cfg.base_images_dir = PathBuf::from(path);
             }
+            "--apps-dir" => {
+                let path = args
+                    .next()
+                    .ok_or_else(|| "--apps-dir requires a directory path argument".to_string())?;
+                cfg.apps_dir = PathBuf::from(path);
+            }
             "--theme" => {
                 let path = args.next().ok_or_else(|| {
                     "--theme requires a JSON theme file path argument".to_string()
@@ -110,6 +119,7 @@ fn parse_args() -> Result<Option<CliConfig>, String> {
                        --mock                 Run with an in-memory mock VMM backend\n\
                        --socket <PATH>        Unix domain socket path (default: {DEFAULT_SOCKET_PATH})\n\
                        --base-images <DIR>    Base images directory (default: {BASE_IMAGES_DIR})\n\
+                       --apps-dir <DIR>       App manifest bundles directory (default: {APPS_DIR})\n\
                        --theme <PATH>         Load a JSON token theme file (or set HYPEROS_THEME)\n\
                        -h, --help             Print this help message"
                 );
@@ -1174,7 +1184,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Box::new(UnixSocketClient::new(&cfg.socket_path))
     };
 
-    let templates = discover_templates(&cfg.base_images_dir, cfg.mock);
+    let mut templates = discover_templates(&cfg.base_images_dir, cfg.mock);
+    let apps = discover_apps(&cfg.apps_dir, cfg.mock);
+    let app_templates = merge_app_manifest_templates(&mut templates, &apps);
+    if app_templates < apps.len() {
+        eprintln!(
+            "vm-control-ui: {} app manifest(s) skipped (base image not installed)",
+            apps.len() - app_templates
+        );
+    }
     let ui = MainWindow::new()?;
     apply_theme_to_ui(&ui, &theme_outcome.theme);
     let state = wire_ui(&ui, cfg.mock, backend, templates);
@@ -1419,7 +1437,7 @@ mod tests {
         assert_eq!(ui.get_wizard_network_mode(), 1);
 
         // 8. R5 telemetry export & R3 runtime assurance monitors + violation badge/toast
-        assert_eq!(ui.get_assurance_monitors().row_count(), 3);
+        assert_eq!(ui.get_assurance_monitors().row_count(), 4);
         assert!(!ui.get_assurance_has_violation());
         ui.invoke_export_telemetry(SharedString::from("9e4b2c10-1a2b-4c3d-8e4f-104088ab0003"));
         assert!(!ui.get_status_is_error(), "{}", ui.get_status_message());

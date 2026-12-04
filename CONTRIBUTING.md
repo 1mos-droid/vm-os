@@ -20,13 +20,14 @@ Keep pull requests focused on a single subsystem unless you are landing an appro
 | Directory | Scope |
 | --- | --- |
 | `kernel-buildroot/` | Buildroot `BR2_EXTERNAL` configs, kernel config, `runit` packaging, board/GRUB image generation, rootfs overlay |
-| `vmm-daemon/` | Rust VM lifecycle daemon, `crosvm` supervision, Btrfs storage & network sandboxing |
+| `vmm-daemon/` | Rust VM lifecycle daemon, unprivileged `crosvm` supervision, Btrfs storage, runtime monitor FFI, network sandboxing |
+| `assurance/` | NASA FRET requirements, formalization scripts, Z3 realizability verifier, runtime assurance documentation |
 | `vm-control-ui/` | Lightweight native desktop GUI client over `/run/hyperos/vmm.sock` (plus `--mock` mode) |
 | `ui-kit/` | Strata design system (Slint tokens, components, Inter font) shared by both UIs |
 | `desktop-shell/` | Workspace-First Wayland compositor (Smithay + Slint) talking to `/run/hyperos/vmm.sock` (plus `--mock` mode) |
-| `guest-images/` | Reproducible guest base-image build scripts and import manifests |
-| `docs/` | Operational, cloud-testing, and user documentation |
-| `scripts/` & `.github/workflows/` | Config validators, compiler wrappers, and CI pipelines |
+| `guest-images/` | Reproducible guest base-image build scripts, manifests, and F12 declarative `app-manifest.json` bundles |
+| `docs/` | Operational, cloud-testing, verified-boot, and user documentation |
+| `scripts/` & `.github/workflows/` | Config validators, app/image installers, compiler wrappers, and CI pipelines |
 
 ### What Must Never Be Committed
 
@@ -59,8 +60,8 @@ All contributions are reviewed against the following invariants from `ARCHITECTU
 - **Strict framing:** Single UTF-8 JSON object followed by LF (`\n`), max `65536` bytes including LF. Close oversized connections without parsing further.
 - **Strict schemas:** Reject unknown keys, batches, notifications, positional parameters, and non-integer numeric values (no floats, booleans, or numeric strings for integer fields). Never return both `result` and `error`.
 - **No shell interpolation:** Never interpolate RPC request values into a shell command.
-- **Socket authorization:** Keep `/run/hyperos` (`0700`) and `/run/hyperos/vmm.sock` (`0600`) owned by `root:root` with `SO_PEERCRED` UID 0 verification. Never expose the socket to unprivileged users or forward it over TCP without an approved authorization design in `ARCHITECTURE.md`.
-- **No blind retries on mutations:** Clients may reconnect and call `list_vms` after a timeout, but must not blindly retry mutating RPCs (`create_vm`, `start_vm`, `stop_vm`, `pause_vm`, `snapshot_vm`, `set_balloon_ram`, `set_network_mode`).
+- **Socket authorization:** Keep `/run/hyperos` (`0750`) and `/run/hyperos/vmm.sock` (`0660`) owned by `root:hyperos` (`0700`/`0600` `root:root` fallback if the group is absent), enforcing `SO_PEERCRED` verification for UID 0 or `hyperos` group members (read via `/proc/<pid>/status`). Never forward the socket over TCP.
+- **No blind retries on mutations:** Clients may reconnect and call read-only RPCs (`list_vms`, `list_snapshots`, `list_captures`, `assurance_status`) after a timeout, but must not blindly retry mutating RPCs (`create_vm`, `start_vm`, `stop_vm`, `pause_vm`, `snapshot_vm`, `restore_snapshot`, `delete_snapshot`, `set_balloon_ram`, `set_network_mode`, `start_capture`, `stop_capture`, `delete_capture`).
 
 ### Hypervisor, Memory, and UX Safety
 - **Hardware virtualization only:** Use `/dev/kvm` with `crosvm` jail/seccomp enabled; never fall back to software emulation.

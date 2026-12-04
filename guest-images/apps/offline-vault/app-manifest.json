@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "app_id": "offline-vault",
+  "display_name": "Offline Document Vault",
+  "version": "1.0.0",
+  "base_image_id": "alpine-3-21-virtio",
+  "base_image_rootfs_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "resources": {
+    "vcpu_count": 1,
+    "ram_mib": 512,
+    "idle_balloon_mib": 256
+  },
+  "network_mode": "isolated",
+  "disposable": false,
+  "display_mode": "full",
+  "shared_folders": [],
+  "clipboard_policy": "disabled"
+}

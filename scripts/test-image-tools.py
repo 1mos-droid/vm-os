@@ -216,6 +216,37 @@ print(json.dumps({'jsonrpc': '2.0', 'id': req['id'], 'result': res}))
         self.assertIn('Open MCT', ana.stdout)
         self.assertIn('ro,nofail', ana.stdout)
 
+    def test_app_manifest_validator_and_installer(self):
+        installer = REPO / 'scripts/install-app-manifest.py'
+        apps_dest = self.root / 'installed-apps'
+        for sample_dir in sorted((REPO / 'guest-images/apps').iterdir()):
+            if sample_dir.is_dir():
+                r = subprocess.run([installer, str(sample_dir), '--dry-run'],
+                                   capture_output=True, text=True, check=True)
+                self.assertIn('VALID app-manifest:', r.stdout)
+
+        # Install one sample app bundle cleanly and check permissions (0750 / 0640)
+        sample = REPO / 'guest-images/apps/disposable-browser'
+        subprocess.run(
+            [installer, str(sample), '--apps-dir', str(apps_dest)],
+            capture_output=True, text=True, check=True,
+        )
+        installed_manifest = apps_dest / 'disposable-browser/app-manifest.json'
+        self.assertTrue(installed_manifest.is_file())
+        self.assertEqual((apps_dest / 'disposable-browser').stat().st_mode & 0o777, 0o750)
+        self.assertEqual(installed_manifest.stat().st_mode & 0o777, 0o640)
+
+        # Unknown key or raw host path in shared_folders must fail closed
+        bad_dir = self.root / 'bad-app'
+        bad_dir.mkdir()
+        doc = json.loads((sample / 'app-manifest.json').read_text())
+        doc['app_id'] = 'bad-app'
+        doc['shared_folders'] = ['/home/user/.ssh']
+        (bad_dir / 'app-manifest.json').write_text(json.dumps(doc))
+        bad = subprocess.run([installer, str(bad_dir), '--dry-run'], capture_output=True, text=True)
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn('shared_folders', bad.stderr)
+
 
 if __name__ == '__main__':
     unittest.main()

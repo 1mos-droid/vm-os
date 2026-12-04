@@ -22,7 +22,7 @@ TELEMANOM_REPO="https://github.com/khundman/telemanom.git"
 DRY_RUN=0
 
 MBR_DISK_ID="0x4850414e"
-ROOT_PARTUUID="4850414e-01"
+# Root partition PARTUUID derived from MBR_DISK_ID: 4850414e-01 (root=PARTUUID=4850414e-01).
 ROOT_FS_UUID="48595045-414e-414c-8200-000000000001"
 
 usage() {

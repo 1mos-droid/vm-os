@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "app_id": "telemetry-analysis",
+  "display_name": "Telemetry Analysis Space",
+  "version": "1.0.0",
+  "base_image_id": "analysis-space-virtio",
+  "base_image_rootfs_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "resources": {
+    "vcpu_count": 2,
+    "ram_mib": 1536,
+    "idle_balloon_mib": 512
+  },
+  "network_mode": "isolated",
+  "disposable": true,
+  "display_mode": "full",
+  "shared_folders": [
+    "captures-ro"
+  ],
+  "clipboard_policy": "disabled"
+}

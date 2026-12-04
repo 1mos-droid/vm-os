@@ -552,7 +552,7 @@ impl KmsSession {
         #[cfg(feature = "kms")]
         if let Some(notifier) = session_rc.borrow_mut().take_notifier() {
             let disp = Rc::clone(&display_rc);
-            let li = libinput_ctrl.clone();
+            let mut li = libinput_ctrl.clone();
             let win = Rc::clone(&self.window);
             handle
                 .insert_source(notifier, move |event, _, _| match event {

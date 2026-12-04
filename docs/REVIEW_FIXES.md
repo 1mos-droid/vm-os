@@ -303,6 +303,13 @@ Optional CI job that runs IKOS over minijail at the pinned commit (the C
 library under crosvm's sandbox). Report findings as an artifact; it does not
 fail the build until the baseline is triaged.
 
+*Status:* `.github/workflows/ikos.yml` builds IKOS `v3.5` (commit
+`1d98c65d…`) from upstream source at CI time with LLVM 14, following
+upstream's own `build-linux.yml`, and caches `~/.local/ikos` per commit. Nothing
+NOSA-licensed lands in the repository or `hyperos.img`. (There is no public
+prebuilt IKOS container image; the earlier `ghcr.io/nasa-sw-vnv/ikos` reference
+was denied by the registry.)
+
 ### R5. Telemetry export (Claude)
 
 Add a read-only `export_telemetry {vm_id}` RPC (contract change) that writes
@@ -375,5 +382,5 @@ Nothing in phase 2 or 3 that touches the API starts until A0 is approved.
 - [x] A0 (approved 2026-11-22) · [x] A1 · [x] A2 · [x] A3 · [x] A4 · [x] A5
 - [x] B1 · [x] B2 · [x] B3 · [x] B4 · [x] B5 (design + dm-verity initramfs, A/B builder, `hyperos-update`, `boot-health`) · [x] B6
 - [x] C1 · [x] C2 · [x] C3 · [x] C4 · [x] C5
-- [x] R1 (realizability check open) · [x] R2 · [x] R3 · [x] R4 · [x] R5 · [x] R6
+- [x] R1 (`HYP001`–`HYP004` + Z3 consistency & realizability verified) · [x] R2 · [x] R3 · [x] R4 · [x] R5 · [x] R6
 - [x] S1 · [x] S2 · [x] S3
