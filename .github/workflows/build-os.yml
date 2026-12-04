@@ -187,10 +187,16 @@ jobs:
       - name: Boot HyperOS image in QEMU and verify host startup
         run: |
           set -euo pipefail
-          cp --sparse=always boot-artifact/hyperos.img scratch-boot.img
+          # upload-artifact@v4 preserves paths relative to the common ancestor (`output/`),
+          # so hyperos.img extracts to boot-artifact/images/hyperos.img.
+          IMG_PATH="boot-artifact/images/hyperos.img"
+          test -f "$IMG_PATH"
+          cp --sparse=always "$IMG_PATH" scratch-boot.img
           truncate -s 2G scratch-boot.img
           ACCEL="-accel tcg"
-          CPU="qemu64"
+          # Buildroot targets x86-64-v2 (SSE4.1/SSE4.2); baseline qemu64 lacks SSE4.1
+          # and traps with SIGILL in init/musl under TCG.
+          CPU="max"
           if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
             ACCEL="-enable-kvm"
             CPU="host"
@@ -203,8 +209,12 @@ jobs:
           QEMU_PID=$!
           ok=0
           for _ in $(seq 1 150); do
+            if grep -q "Kernel panic" boot-serial.log; then
+              break
+            fi
             if grep -q "hyperos-initramfs.*Mounting read-only EROFS" boot-serial.log && \
-               grep -q "Mounting persistent Btrfs data partition" boot-serial.log; then
+               grep -q "Mounting persistent Btrfs data partition" boot-serial.log && \
+               grep -q "runit: enter stage: /etc/runit/2" boot-serial.log; then
               ok=1
               break
             fi
@@ -219,4 +229,5 @@ jobs:
         if: always()
         with:
           name: hyperos-boot-log-${{ github.sha }}
+          if-no-files-found: ignore
           path: boot-serial.log
