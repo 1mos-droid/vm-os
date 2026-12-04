@@ -60,12 +60,15 @@ jobs:
       - name: Install Ogma and Copilot
         run: |
           # Ogma's bzlib-conduit dependency needs the bzip2 C headers.
-          sudo apt-get update && sudo apt-get install -y libbz2-dev
+          sudo apt-get update && sudo apt-get install -y libbz2-dev z3
           cabal update
           cabal install --lib --package-env default \
             copilot-$COPILOT_VERSION copilot-c99 copilot-core copilot-language copilot-libraries
           command -v ogma || cabal install --installdir="$HOME/.local/bin" ogma-cli-$OGMA_VERSION
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Verify requirement consistency and realizability (Z3)
+        run: python3 assurance/tools/check_realizability.py
 
       # Save even if a later step fails, so retries don't rebuild from scratch.
       - name: Save Haskell build cache

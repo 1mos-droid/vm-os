@@ -65,20 +65,20 @@ the musl target, and select fontconfig, FreeType and DejaVu fonts for Slint's
 software text rendering. They stay off in the default defconfig because the
 graphical session has not yet been booted on real hardware.
 
-To try a graphical build, enable eudev device management and both packages.
-When those binaries are installed, runit starts udev and seatd and launches the
-shell under UID 1000, with `hyperos` and `video` groups, a private XDG runtime
-directory and the seatd backend; the shell picks its KMS backend on its own.
-VM Studio is installed for launching from the session. No root GUI or password
-login is enabled. Membership in `hyperos` lets the session use the daemon's
-control socket (A3).
+To build the full standalone graphical desktop image, use the `hyperos_x86_64_desktop_defconfig` profile (which enables eudev, `seatd`, `desktop-shell`, `vm-control-ui`, `cryptsetup`, and `lvm2`):
 
-## Verified boot and updates (B5)
+```sh
+make -C buildroot O="$PWD/output" BR2_EXTERNAL="$PWD/kernel-buildroot" hyperos_x86_64_desktop_defconfig
+```
 
-[VERIFIED_BOOT.md](VERIFIED_BOOT.md) is the design required before implementation
-by `docs/REVIEW_FIXES.md` B5. The current partition layout and boot behavior are
-unchanged. Authenticated UEFI boot, dm-verity enforcement, two root slots,
-activation counters and rollback are not implemented by this change.
+When those packages are installed, runit starts `udev`, `seatd`, `network` (wired/USB DHCP + default-drop host firewall, or loopback-only under `hyperos.offline=1`), and `boot-health`, and launches the shell under UID 1000 (`desktop:hyperos:video`). `/usr/bin/hyperos-net` manages uplink status and firewall rules, and `/usr/bin/hyperos-vm` provides full standalone CLI VM/snapshot/capture/assurance/telemetry management. Membership in `hyperos` grants access to `/run/hyperos/vmm.sock` (A3), `/run/hyperos/vsock-cids.json`, and `/var/lib/hyperos/{captures,apps}/`.
+
+## Verified boot, A/B updates, installer & app bundles (B5, F12)
+
+- **Verified boot & A/B image (`B5`):** [VERIFIED_BOOT.md](VERIFIED_BOOT.md) specifies the architecture; `scripts/build-verity-ab.sh` converts a `hyperos.img` build into a 4-partition `hyperos-ab.img` (`ROOT_A`, `ROOT_B`, dual dm-verity hash trees, and `grubenv` A/B selection), and `initramfs/init` enforces fail-closed `dm-verity` root verification when `hyperos.verity_root_hash` is set.
+- **Updates & health confirmation:** `/usr/sbin/hyperos-update` stages verified updates into the inactive slot, and `/etc/sv/boot-health/run` confirms healthy boots to prevent fallback on reboot.
+- **Bare-metal USB / disk installer:** `scripts/install-hyperos.sh --target /dev/sdX` flashes and SHA-256-verifies any `hyperos*.img` safely.
+- **Declarative App Manifests (`F12`):** `scripts/install-app-manifest.py` validates and installs sample `app-manifest.json` bundles (`guest-images/apps/*`) into `/var/lib/hyperos/apps/`.
 
 ## Local checks
 
@@ -88,6 +88,4 @@ python3 scripts/test-image-tools.py
 scripts/test-v1-release.sh --dry-run
 ```
 
-CI also validates resolved Buildroot/kernel configs, disk partition structure,
-installed crosvm/policies, target loader/CLI availability and the packaged daemon
-RPC. A real KVM boot and graphical session remain separate acceptance gates.
+CI validates resolved Buildroot/kernel configs, Z3 requirement realizability, disk partition structure, installed crosvm/policies, target loader/CLI availability, packaged daemon RPC, IKOS static analysis on minijail, UI crates, and the QEMU `boot-test` job. Real bare-metal KVM + GPU/input hardware acceptance remains a separate manual verification gate.

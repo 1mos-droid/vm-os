@@ -2,11 +2,11 @@
 
 use crate::client::{ClientError, VmmBackend};
 use crate::rpc::{
-    encode_frame, error_code, is_valid_image_id, is_valid_uuid, is_valid_vm_name, Capture,
-    CaptureState, CreateVmParams, EmptyResult, ListCapturesResult, ListSnapshotsResult,
+    encode_frame, error_code, is_valid_image_id, is_valid_uuid, is_valid_vm_name, AssuranceMonitor,
+    Capture, CaptureState, CreateVmParams, EmptyResult, ListCapturesResult, ListSnapshotsResult,
     ListVmsResult, NetworkMode, RpcError, RpcMethodCall, RpcMethodEnvelope, RpcResponse, Snapshot,
-    Vm, VmState, CAPTURE_MAX_BYTES, HOST_RAM_RESERVE_MIB, MAX_FRAME_BYTES, MAX_VCPU_COUNT,
-    MAX_VM_RAM_MIB, MIN_VCPU_COUNT, MIN_VM_RAM_MIB,
+    TelemetryExport, Vm, VmState, CAPTURE_MAX_BYTES, HOST_RAM_RESERVE_MIB, MAX_FRAME_BYTES,
+    MAX_VCPU_COUNT, MAX_VM_RAM_MIB, MIN_VCPU_COUNT, MIN_VM_RAM_MIB,
 };
 use std::collections::{BTreeMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -22,6 +22,7 @@ pub struct MockVmmBackend {
     vms: BTreeMap<String, Vm>,
     snapshots: Vec<Snapshot>,
     captures: Vec<Capture>,
+    monitors: Vec<AssuranceMonitor>,
 }
 
 impl MockVmmBackend {
@@ -95,10 +96,43 @@ impl MockVmmBackend {
 
     /// Create an empty mock backend with explicit host RAM (MiB) and CPU count.
     pub fn empty(host_mem_total_mib: u64, host_online_cpus: u32) -> Self {
-        let known_images = ["alpine-3-21-virtio", "debian-12-slim-virtio", "linux-demo"]
-            .into_iter()
-            .map(String::from)
-            .collect();
+        let known_images = [
+            "alpine-3-21-virtio",
+            "debian-12-slim-virtio",
+            "linux-demo",
+            "science-lab-virtio",
+            "analysis-space-virtio",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+
+        let monitors = vec![
+            AssuranceMonitor {
+                id: "HYP001".to_string(),
+                requirement:
+                    "host shall always satisfy nat_spaces_lan_blocked = nat_spaces_running"
+                        .to_string(),
+                state: "ok".to_string(),
+            },
+            AssuranceMonitor {
+                id: "HYP002".to_string(),
+                requirement: "host shall always satisfy reserved_ram_mib <= ram_budget_mib"
+                    .to_string(),
+                state: "ok".to_string(),
+            },
+            AssuranceMonitor {
+                id: "HYP003".to_string(),
+                requirement: "host shall always satisfy largest_capture_bytes <= 268435456"
+                    .to_string(),
+                state: "ok".to_string(),
+            },
+            AssuranceMonitor {
+                id: "HYP004".to_string(),
+                requirement: "host shall always satisfy crosvm_root_processes = 0".to_string(),
+                state: "ok".to_string(),
+            },
+        ];
 
         Self {
             host_mem_total_mib,
@@ -107,6 +141,16 @@ impl MockVmmBackend {
             vms: BTreeMap::new(),
             snapshots: Vec::new(),
             captures: Vec::new(),
+            monitors,
+        }
+    }
+
+    /// Simulate a runtime assurance monitor violation in `--mock` / tests (R3).
+    pub fn simulate_violation(&mut self, id: &str) {
+        for m in &mut self.monitors {
+            if m.id == id {
+                m.state = "violated".to_string();
+            }
         }
     }
 
@@ -738,6 +782,26 @@ impl VmmBackend for MockVmmBackend {
         }
         self.captures.remove(pos);
         Ok(())
+    }
+
+    fn assurance_status(&mut self) -> Result<Vec<AssuranceMonitor>, ClientError> {
+        Ok(self.monitors.clone())
+    }
+
+    fn export_telemetry(&mut self, vm_id: &str) -> Result<TelemetryExport, ClientError> {
+        if !is_valid_uuid(vm_id) {
+            return Err(rpc_err(error_code::INVALID_PARAMS, "invalid vm_id UUID"));
+        }
+        if !self.vms.contains_key(vm_id) {
+            return Err(rpc_err(error_code::NOT_FOUND, "VM not found"));
+        }
+        Ok(TelemetryExport {
+            export_id: uuid::Uuid::new_v4().hyphenated().to_string(),
+            vm_id: vm_id.to_string(),
+            created_at: utc_rfc3339_seconds(),
+            bytes: 640,
+            records: 5,
+        })
     }
 
     fn register_template_image(&mut self, image_id: &str) {

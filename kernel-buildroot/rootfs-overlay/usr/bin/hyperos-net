@@ -1,0 +1,61 @@
+#!/bin/sh
+# HyperOS host uplink & air-gap kill-switch CLI.
+set -eu
+export PATH=/sbin:/bin:/usr/sbin:/usr/bin
+
+usage() {
+    cat <<'EOF'
+Usage: hyperos-net <command>
+
+Commands:
+  status      Show host uplink interface, IP address, default route, and offline shield state
+  offline     Enable global air-gap kill-switch (tear down uplink, disable DHCP)
+  online      Disable air-gap kill-switch and bring up wired DHCP uplink
+EOF
+}
+
+cmd=${1:-status}
+case "$cmd" in
+    status)
+        if [ -f /run/hyperos/offline ]; then
+            echo "mode: offline (air-gap kill-switch active)"
+        else
+            echo "mode: online"
+        fi
+        if [ -f /run/hyperos/uplink-iface ]; then
+            iface=$(cat /run/hyperos/uplink-iface)
+            echo "uplink: $iface"
+            ip -brief addr show dev "$iface" 2>/dev/null || true
+        else
+            echo "uplink: none"
+        fi
+        echo "default route:"
+        ip route show default 2>/dev/null || echo "  (none)"
+        ;;
+    offline)
+        touch /run/hyperos/offline
+        if [ -e /run/service/network ]; then
+            sv down /run/service/network 2>/dev/null || true
+        fi
+        if [ -f /run/hyperos/uplink-iface ]; then
+            iface=$(cat /run/hyperos/uplink-iface)
+            ip addr flush dev "$iface" 2>/dev/null || true
+            ip link set dev "$iface" down 2>/dev/null || true
+        fi
+        echo "HyperOS host uplink disabled (offline shield active)."
+        ;;
+    online)
+        rm -f /run/hyperos/offline
+        if [ -e /run/service/network ]; then
+            sv up /run/service/network 2>/dev/null || true
+        fi
+        echo "HyperOS host uplink enabled."
+        ;;
+    -h|--help)
+        usage
+        ;;
+    *)
+        usage >&2
+        exit 2
+        ;;
+esac

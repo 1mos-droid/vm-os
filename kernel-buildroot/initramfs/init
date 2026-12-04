@@ -28,6 +28,9 @@ ROOT_PARTUUID="48595045-0000-4000-8000-000000000002"
 DATA_PARTUUID="48595045-0000-4000-8000-000000000003"
 DATA_LABEL="HYPEROS_DATA"
 OVERLAY_SIZE="128M"
+VERITY_ROOT_HASH=""
+VERITY_HASH_OFFSET=""
+BOOT_SLOT=""
 
 for param in $(cat /proc/cmdline); do
     case "$param" in
@@ -46,10 +49,26 @@ for param in $(cat /proc/cmdline); do
         hyperos.overlay_size=*)
             OVERLAY_SIZE=${param#hyperos.overlay_size=}
             ;;
+        hyperos.verity_root_hash=*)
+            VERITY_ROOT_HASH=${param#hyperos.verity_root_hash=}
+            ;;
+        hyperos.verity_hash_offset=*)
+            VERITY_HASH_OFFSET=${param#hyperos.verity_hash_offset=}
+            ;;
+        hyperos.slot=*)
+            BOOT_SLOT=${param#hyperos.slot=}
+            ;;
     esac
 done
 
-log "Boot mode: $MODE (overlay tmpfs=${OVERLAY_SIZE})"
+fail_closed() {
+    log "SECURITY FATAL (fail-closed): $*"
+    sync 2>/dev/null || true
+    # Never drop to an interactive root shell on a dm-verity failure (VERIFIED_BOOT.md).
+    poweroff -f 2>/dev/null || halt -f 2>/dev/null || exit 1
+}
+
+log "Boot mode: $MODE (overlay tmpfs=${OVERLAY_SIZE}, slot=${BOOT_SLOT:-single})"
 
 wait_for_block_dev() {
     # $1 = primary blkid filter (e.g. PARTUUID=...), $2 = fallback filter
@@ -181,13 +200,32 @@ mount_persistent_data() {
     btrfs filesystem resize max /newroot/var/lib/hyperos >/dev/null 2>&1 || true
 }
 
-# 1. Locate and mount the read-only EROFS root filesystem.
+# 1. Locate and mount the read-only EROFS root filesystem (via dm-verity when configured).
 root_dev=$(wait_for_block_dev "PARTUUID=$ROOT_PARTUUID" "TYPE=erofs") \
-    || die "read-only EROFS root partition (PARTUUID=$ROOT_PARTUUID) not found"
+    || { [ -n "$VERITY_ROOT_HASH" ] && fail_closed "root partition ($ROOT_PARTUUID) not found" || die "read-only EROFS root partition (PARTUUID=$ROOT_PARTUUID) not found"; }
+
+mount_root_dev=$root_dev
+if [ -n "$VERITY_ROOT_HASH" ]; then
+    command -v veritysetup >/dev/null 2>&1 || fail_closed "veritysetup missing in initramfs"
+    log "Opening dm-verity root on $root_dev"
+    if [ -n "$VERITY_HASH_OFFSET" ]; then
+        veritysetup open --hash-offset="$VERITY_HASH_OFFSET" "$root_dev" hyperos-root "$root_dev" "$VERITY_ROOT_HASH" \
+            || fail_closed "dm-verity verification failed for $root_dev"
+    else
+        veritysetup open "$root_dev" hyperos-root "$root_dev" "$VERITY_ROOT_HASH" \
+            || fail_closed "dm-verity verification failed for $root_dev"
+    fi
+    mount_root_dev="/dev/mapper/hyperos-root"
+    [ -b "$mount_root_dev" ] || fail_closed "dm-verity device $mount_root_dev did not appear"
+fi
 
 mkdir -p /mnt/lower /mnt/rw /newroot
-log "Mounting read-only EROFS rootfs $root_dev"
-mount -t erofs -o ro "$root_dev" /mnt/lower || die "failed to mount EROFS root $root_dev"
+log "Mounting read-only EROFS rootfs $mount_root_dev"
+if [ -n "$VERITY_ROOT_HASH" ]; then
+    mount -t erofs -o ro "$mount_root_dev" /mnt/lower || fail_closed "failed to mount verified EROFS root"
+else
+    mount -t erofs -o ro "$mount_root_dev" /mnt/lower || die "failed to mount EROFS root $mount_root_dev"
+fi
 
 # 2. Mount 128 MiB tmpfs OverlayFS upper layer so host logs/tmp writes never wear USB flash.
 mount -t tmpfs -o "size=${OVERLAY_SIZE},mode=0755" tmpfs /mnt/rw || die "failed to mount OverlayFS tmpfs"
@@ -207,9 +245,12 @@ case "$MODE" in
         ;;
 esac
 
-mkdir -p /newroot/var/lib/hyperos/base-images /newroot/var/lib/hyperos/instances
-chmod 0700 /newroot/var/lib/hyperos /newroot/var/lib/hyperos/base-images /newroot/var/lib/hyperos/instances
+mkdir -p /newroot/var/lib/hyperos/base-images /newroot/var/lib/hyperos/instances /newroot/var/lib/hyperos/captures
+chmod 0700 /newroot/var/lib/hyperos/base-images /newroot/var/lib/hyperos/instances
 printf '%s\n' "$MODE" > /newroot/etc/hyperos-boot-mode
+if [ -n "$BOOT_SLOT" ]; then
+    printf '%s\n' "$BOOT_SLOT" > /newroot/etc/hyperos-slot
+fi
 
 # 4. Hand off /dev and switch_root into runit (/sbin/init).
 mkdir -p /newroot/dev /newroot/proc /newroot/sys

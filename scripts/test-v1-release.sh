@@ -1,7 +1,7 @@
 #!/bin/sh
 # Boot a scratch host image and an imported Alpine VM; preserve the input image.
 set -eu
-repo=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+repo=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 IMAGE=output/images/hyperos.img
 GUEST_DIR=
 BOOT_MODE=bios
@@ -32,7 +32,10 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 case "$RAM_MIB:$EXPAND_GIB" in *[!0-9:]*|:*|*:) usage >&2; exit 2;; esac
-[ "$RAM_MIB" -ge 2048 ] && [ "$EXPAND_GIB" -ge 4 ] || { echo 'Need >=2048 MiB RAM and >=4 GiB scratch disk' >&2; exit 2; }
+if [ "$RAM_MIB" -lt 2048 ] || [ "$EXPAND_GIB" -lt 4 ]; then
+    echo 'Need >=2048 MiB RAM and >=4 GiB scratch disk' >&2
+    exit 2
+fi
 if [ "$DRY_RUN" -eq 1 ]; then
     cat <<PLAN
 Scratch boot plan ($BOOT_MODE):
@@ -49,13 +52,17 @@ fi
 for tool in python3 qemu-system-x86_64 mcopy losetup mount umount blkid cp truncate; do
     command -v "$tool" >/dev/null || { echo "Missing $tool" >&2; exit 1; }
 done
-[ -r /dev/kvm ] && [ -w /dev/kvm ] || { echo '/dev/kvm is required' >&2; exit 1; }
+if [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then
+    echo '/dev/kvm is required' >&2
+    exit 1
+fi
 [ -s "$IMAGE" ] || { echo "Missing $IMAGE" >&2; exit 1; }
 if [ "$BOOT_MODE" = uefi ]; then
     [ -r "$OVMF_CODE" ] || { echo "Missing $OVMF_CODE" >&2; exit 1; }
 fi
 work=$(mktemp -d "${TMPDIR:-/tmp}/hyperos-release.XXXXXX")
 pid=
+# shellcheck disable=SC2317 # invoked indirectly via trap
 cleanup() {
     if [ -n "$pid" ]; then kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi
     # Retain logs after failure as well as success, but reclaim the large scratch disk.

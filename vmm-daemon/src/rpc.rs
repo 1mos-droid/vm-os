@@ -66,6 +66,7 @@ pub mod method {
     pub const LIST_CAPTURES: &str = "list_captures";
     pub const DELETE_CAPTURE: &str = "delete_capture";
     pub const ASSURANCE_STATUS: &str = "assurance_status";
+    pub const EXPORT_TELEMETRY: &str = "export_telemetry";
 }
 
 /// Validate a JSON-RPC request ID: 1-64 ASCII letters, digits, `_`, or `-`.
@@ -281,6 +282,17 @@ pub struct AssuranceStatusResult {
     pub monitors: Vec<AssuranceMonitor>,
 }
 
+/// Wire `export_telemetry` result object (`ARCHITECTURE.md`, R5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TelemetryExport {
+    pub export_id: String,
+    pub vm_id: String,
+    pub created_at: String,
+    pub bytes: u64,
+    pub records: u64,
+}
+
 /// Wire `list_vms` result object (`ARCHITECTURE.md`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -397,6 +409,7 @@ pub enum RpcCall {
     ListCaptures(VmIdParams),
     DeleteCapture(CaptureRefParams),
     AssuranceStatus(EmptyParams),
+    ExportTelemetry(VmIdParams),
 }
 
 /// Validated incoming JSON-RPC 2.0 request.
@@ -559,6 +572,9 @@ pub fn parse_request_line(line: &str) -> Result<ParsedRequest, RequestParseError
         method::LIST_CAPTURES => RpcCall::ListCaptures(parse_params(params_val, &id, method_name)?),
         method::ASSURANCE_STATUS => {
             RpcCall::AssuranceStatus(parse_params(params_val, &id, method_name)?)
+        }
+        method::EXPORT_TELEMETRY => {
+            RpcCall::ExportTelemetry(parse_params(params_val, &id, method_name)?)
         }
         method::DELETE_CAPTURE => {
             RpcCall::DeleteCapture(parse_params(params_val, &id, method_name)?)

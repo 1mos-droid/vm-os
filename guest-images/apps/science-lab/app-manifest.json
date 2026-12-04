@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "app_id": "science-lab",
+  "display_name": "Science Lab Workspace",
+  "version": "1.0.0",
+  "base_image_id": "science-lab-virtio",
+  "base_image_rootfs_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "resources": {
+    "vcpu_count": 2,
+    "ram_mib": 2048,
+    "idle_balloon_mib": 1024
+  },
+  "network_mode": "nat",
+  "disposable": false,
+  "display_mode": "full",
+  "shared_folders": [
+    "notebooks"
+  ],
+  "clipboard_policy": "bidirectional"
+}

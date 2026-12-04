@@ -1,0 +1,108 @@
+name: IKOS Static Analysis (minijail)
+
+# Optional CI static analysis of pinned minijail C sources using NASA IKOS
+# (docs/REVIEW_FIXES.md R4). Reports findings as an artifact without vendoring
+# NOSA-licensed software into the repository or hyperos.img.
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 6 * * 1"
+  pull_request:
+    paths:
+      - "kernel-buildroot/package/crosvm/**"
+      - ".github/workflows/ikos.yml"
+
+permissions:
+  contents: read
+
+env:
+  # NASA IKOS is built at CI time from a pinned upstream release (never vendored).
+  # Install recipe mirrors upstream .github/workflows/build-linux.yml at this tag.
+  IKOS_VERSION: v3.5
+  IKOS_COMMIT: 1d98c65d282554ffb6997dba67b0f8e41e22e169
+  IKOS_PREFIX: /home/runner/.local/ikos
+
+jobs:
+  ikos-minijail:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Extract pinned minijail commit from crosvm.mk
+        id: pin
+        run: |
+          commit=$(sed -n 's/^CROSVM_MINIJAIL_VERSION = //p' kernel-buildroot/package/crosvm/crosvm.mk)
+          test -n "$commit"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+
+      - name: Install IKOS build dependencies (LLVM 14)
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends \
+            gcc g++ cmake libgmp-dev libboost-dev libboost-filesystem-dev \
+            libboost-system-dev libboost-thread-dev libboost-test-dev \
+            libsqlite3-dev libtbb-dev libz-dev libedit-dev \
+            python3 python3-pip python3-venv \
+            llvm-14 llvm-14-dev llvm-14-tools clang-14
+
+      - name: Cache IKOS install
+        id: ikos-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.IKOS_PREFIX }}
+          key: ikos-${{ env.IKOS_COMMIT }}-ubuntu-24.04-llvm14
+
+      - name: Build pinned NASA IKOS from upstream source
+        if: steps.ikos-cache.outputs.cache-hit != 'true'
+        run: |
+          git init ikos-src
+          git -C ikos-src remote add origin https://github.com/NASA-SW-VnV/ikos.git
+          git -C ikos-src fetch --depth 1 origin "$IKOS_COMMIT"
+          git -C ikos-src checkout --detach FETCH_HEAD
+          test "$(git -C ikos-src rev-parse HEAD)" = "$IKOS_COMMIT"
+          cmake -S ikos-src -B ikos-build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+            -DCMAKE_INSTALL_PREFIX="$IKOS_PREFIX" \
+            -DLLVM_CONFIG_EXECUTABLE=/usr/lib/llvm-14/bin/llvm-config
+          cmake --build ikos-build -j"$(nproc)"
+          cmake --install ikos-build
+
+      - name: Verify IKOS
+        run: |
+          echo "$IKOS_PREFIX/bin" >> "$GITHUB_PATH"
+          "$IKOS_PREFIX/bin/ikos" --version
+
+      - name: Fetch pinned minijail source
+        run: |
+          curl --fail --location --retry 3 \
+            "https://github.com/google/minijail/archive/${{ steps.pin.outputs.commit }}.tar.gz" \
+            -o minijail.tar.gz
+          mkdir -p minijail-src
+          tar -xzf minijail.tar.gz -C minijail-src --strip-components=1
+
+      # Non-blocking until baseline findings are triaged (docs/REVIEW_FIXES.md R4):
+      # per-file analysis errors/findings are recorded in the report, not failed on.
+      - name: Run NASA IKOS over minijail C sources
+        run: |
+          mkdir -p ikos-report
+          for f in libminijail.c syscall_filter.c util.c bpf.c; do
+            [ -f "minijail-src/$f" ] || continue
+            base=$(basename "$f" .c)
+            echo "=== Analyzing $f ===" >> ikos-report/ikos-summary.txt
+            (cd minijail-src && ikos -a=boa,dbz,null,uva -I. "$f" \
+              -o "../ikos-report/${base}.db") >> ikos-report/ikos-summary.txt 2>&1 \
+              || echo "ikos exited non-zero for $f (recorded, non-blocking)" >> ikos-report/ikos-summary.txt
+            if [ -f "ikos-report/${base}.db" ]; then
+              ikos-report -f text "ikos-report/${base}.db" > "ikos-report/${base}.txt" 2>&1 || true
+            fi
+          done
+          cat ikos-report/ikos-summary.txt | tail -n 200
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ikos-minijail-report-${{ steps.pin.outputs.commit }}
+          if-no-files-found: ignore
+          path: ikos-report/

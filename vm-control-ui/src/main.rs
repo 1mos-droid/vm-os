@@ -9,12 +9,13 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
+use vm_control_ui::apps::{discover_apps, merge_app_manifest_templates, APPS_DIR};
 use vm_control_ui::client::{UnixSocketClient, VmmBackend};
 use vm_control_ui::metrics::read_host_metrics;
 use vm_control_ui::mock::MockVmmBackend;
 use vm_control_ui::rpc::{
-    format_capture_bytes, is_valid_vm_name, Capture, CaptureState, CreateVmParams, NetworkMode, Vm,
-    VmState, BASE_IMAGES_DIR, CAPTURES_DIR, DEFAULT_SOCKET_PATH,
+    format_capture_bytes, is_valid_vm_name, AssuranceMonitor, Capture, CaptureState,
+    CreateVmParams, NetworkMode, Vm, VmState, BASE_IMAGES_DIR, CAPTURES_DIR, DEFAULT_SOCKET_PATH,
 };
 use vm_control_ui::studio::{
     advance_store_downloads, compute_cow_storage_savings, default_store_catalog, CheckpointCard,
@@ -31,6 +32,7 @@ struct CliConfig {
     mock: bool,
     socket_path: PathBuf,
     base_images_dir: PathBuf,
+    apps_dir: PathBuf,
     theme: Option<PathBuf>,
 }
 
@@ -40,6 +42,7 @@ impl Default for CliConfig {
             mock: false,
             socket_path: PathBuf::from(DEFAULT_SOCKET_PATH),
             base_images_dir: PathBuf::from(BASE_IMAGES_DIR),
+            apps_dir: PathBuf::from(APPS_DIR),
             theme: None,
         }
     }
@@ -69,6 +72,7 @@ struct AppState {
     policies: HashMap<String, VmClientPolicy>,
     checkpoints: Vec<CheckpointCard>,
     captures: Vec<Capture>,
+    monitors: Vec<AssuranceMonitor>,
     cached_vms: Vec<Vm>,
     settings: GuidedSettings,
 }
@@ -92,6 +96,12 @@ fn parse_args() -> Result<Option<CliConfig>, String> {
                 })?;
                 cfg.base_images_dir = PathBuf::from(path);
             }
+            "--apps-dir" => {
+                let path = args
+                    .next()
+                    .ok_or_else(|| "--apps-dir requires a directory path argument".to_string())?;
+                cfg.apps_dir = PathBuf::from(path);
+            }
             "--theme" => {
                 let path = args.next().ok_or_else(|| {
                     "--theme requires a JSON theme file path argument".to_string()
@@ -109,6 +119,7 @@ fn parse_args() -> Result<Option<CliConfig>, String> {
                        --mock                 Run with an in-memory mock VMM backend\n\
                        --socket <PATH>        Unix domain socket path (default: {DEFAULT_SOCKET_PATH})\n\
                        --base-images <DIR>    Base images directory (default: {BASE_IMAGES_DIR})\n\
+                       --apps-dir <DIR>       App manifest bundles directory (default: {APPS_DIR})\n\
                        --theme <PATH>         Load a JSON token theme file (or set HYPEROS_THEME)\n\
                        -h, --help             Print this help message"
                 );
@@ -208,6 +219,7 @@ fn vm_to_ui(
     policy: Option<&VmClientPolicy>,
     checkpoint_count: usize,
     vm_captures: &[&Capture],
+    assurance_violated: bool,
 ) -> VmItem {
     let short_id = vm.vm_id.chars().take(8).collect::<String>();
     let display_mode = policy
@@ -236,6 +248,7 @@ fn vm_to_ui(
         capture_supported,
         capture_active,
         capture_status_label: SharedString::from(capture_status_label),
+        assurance_violated,
     }
 }
 
@@ -409,10 +422,56 @@ fn refresh_metrics_ui(ui: &MainWindow, state: &AppState) {
     ui.set_cow_savings_ratio(cow.savings_pct as f32 / 100.0);
 }
 
+fn vm_affected_by_violation(vm: &Vm, monitors: &[AssuranceMonitor]) -> bool {
+    monitors.iter().any(|m| {
+        if !m.is_violated() {
+            return false;
+        }
+        match m.id.as_str() {
+            "HYP001" => vm.network_mode == NetworkMode::Nat,
+            _ => true,
+        }
+    })
+}
+
+fn sync_assurance_ui(ui: &MainWindow, state: &AppState) {
+    let items: Vec<AssuranceItem> = state
+        .monitors
+        .iter()
+        .map(|m| AssuranceItem {
+            id: SharedString::from(m.id.as_str()),
+            requirement: SharedString::from(m.requirement.as_str()),
+            state: SharedString::from(m.state.as_str()),
+            violated: m.is_violated(),
+        })
+        .collect();
+    let violated_ids: Vec<&str> = state
+        .monitors
+        .iter()
+        .filter(|m| m.is_violated())
+        .map(|m| m.id.as_str())
+        .collect();
+    ui.set_assurance_monitors(ModelRc::new(VecModel::from(items)));
+    ui.set_assurance_has_violation(!violated_ids.is_empty());
+    if !violated_ids.is_empty() {
+        set_status(
+            ui,
+            format!(
+                "Runtime assurance violation ({}): host failed closed. Inspect Settings -> Assurance and restart vmm-daemon.",
+                violated_ids.join(", ")
+            ),
+            true,
+        );
+    }
+}
+
 fn sync_vms_ui(ui: &MainWindow, state: &mut AppState) {
     match state.backend.list_vms() {
         Ok(vms) => {
             state.cached_vms = vms;
+            if let Ok(monitors) = state.backend.assurance_status() {
+                state.monitors = monitors;
+            }
 
             let mut all_checkpoints = Vec::new();
             let mut all_captures = Vec::new();
@@ -447,7 +506,14 @@ fn sync_vms_ui(ui: &MainWindow, state: &mut AppState) {
                         .iter()
                         .filter(|c| c.vm_id == vm.vm_id)
                         .collect();
-                    vm_to_ui(vm, state.policies.get(&vm.vm_id), cp_count, &vm_caps)
+                    let violated = vm_affected_by_violation(vm, &state.monitors);
+                    vm_to_ui(
+                        vm,
+                        state.policies.get(&vm.vm_id),
+                        cp_count,
+                        &vm_caps,
+                        violated,
+                    )
                 })
                 .collect();
             ui.set_vms(ModelRc::new(VecModel::from(items)));
@@ -458,6 +524,7 @@ fn sync_vms_ui(ui: &MainWindow, state: &mut AppState) {
             set_status(ui, err.to_string(), true);
         }
     }
+    sync_assurance_ui(ui, state);
     sync_checkpoints_ui(ui, state);
     sync_captures_ui(ui, state);
     refresh_metrics_ui(ui, state);
@@ -498,6 +565,7 @@ fn wire_ui(
         policies: HashMap::new(),
         checkpoints: Vec::new(),
         captures: Vec::new(),
+        monitors: Vec::new(),
         cached_vms: Vec::new(),
         settings,
     }));
@@ -507,7 +575,7 @@ fn wire_ui(
         sync_store_and_templates_ui(ui, &st);
         sync_vms_ui(ui, &mut st);
     }
-    if mock_mode {
+    if mock_mode && !ui.get_status_is_error() {
         set_status(
             ui,
             "Running Zero-Script VM Studio in --mock mode (no vmm-daemon required).",
@@ -967,15 +1035,48 @@ fn wire_ui(
         ui.on_use_store_template(move |image_id| {
             if let Some(ui) = ui_weak.upgrade() {
                 let st = state.borrow();
-                if let Some((idx, _)) = st
+                if let Some((idx, tpl)) = st
                     .templates
                     .iter()
                     .enumerate()
                     .find(|(_, t)| t.image_id == image_id.as_str())
                 {
                     ui.set_wizard_template_index(idx as i32);
+                    ui.set_wizard_min_ram_mib(tpl.recommended_min_ram_mib as i32);
+                    ui.set_wizard_max_ram_mib(tpl.recommended_max_ram_mib as i32);
+                    ui.set_wizard_vcpu_count(tpl.recommended_vcpus as i32);
+                }
+                // Science Lab defaults to Full desktop & NAT internet-only (docs/REVIEW_FIXES.md S3).
+                if image_id.as_str() == "science-lab-virtio" {
+                    ui.set_wizard_display_mode(1);
+                    ui.set_wizard_network_mode(1);
+                    ui.set_wizard_memory_profile(2);
                 }
                 ui.set_active_tab(1);
+            }
+        });
+    }
+
+    // Export read-only telemetry JSONL (R5)
+    {
+        let ui_weak = ui.as_weak();
+        let state = Rc::clone(&state);
+        ui.on_export_telemetry(move |vm_id| {
+            if let Some(ui) = ui_weak.upgrade() {
+                let mut st = state.borrow_mut();
+                match st.backend.export_telemetry(vm_id.as_str()) {
+                    Ok(exp) => set_status(
+                        &ui,
+                        format!(
+                            "Exported {} telemetry records ({}) as {}.jsonl",
+                            exp.records,
+                            format_capture_bytes(exp.bytes),
+                            &exp.export_id[..8]
+                        ),
+                        false,
+                    ),
+                    Err(err) => set_status(&ui, err.to_string(), true),
+                }
             }
         });
     }
@@ -1083,7 +1184,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Box::new(UnixSocketClient::new(&cfg.socket_path))
     };
 
-    let templates = discover_templates(&cfg.base_images_dir, cfg.mock);
+    let mut templates = discover_templates(&cfg.base_images_dir, cfg.mock);
+    let apps = discover_apps(&cfg.apps_dir, cfg.mock);
+    let app_templates = merge_app_manifest_templates(&mut templates, &apps);
+    if app_templates < apps.len() {
+        eprintln!(
+            "vm-control-ui: {} app manifest(s) skipped (base image not installed)",
+            apps.len() - app_templates
+        );
+    }
     let ui = MainWindow::new()?;
     apply_theme_to_ui(&ui, &theme_outcome.theme);
     let state = wire_ui(&ui, cfg.mock, backend, templates);
@@ -1175,7 +1284,7 @@ mod tests {
         assert_eq!(ui.get_vms().row_count(), 3);
         assert_eq!(ui.get_checkpoints().row_count(), 1);
         assert_eq!(ui.get_captures().row_count(), 1);
-        assert_eq!(ui.get_store_cards().row_count(), 4);
+        assert_eq!(ui.get_store_cards().row_count(), 6);
 
         let web_vm = (0..ui.get_vms().row_count())
             .filter_map(|i| ui.get_vms().row_data(i))
@@ -1320,5 +1429,46 @@ mod tests {
         window.draw_if_needed(|renderer| {
             renderer.render(&mut frame_buf, 1100);
         });
+
+        // 7. S3 Science Lab store card defaults to Full Environment + NAT internet-only
+        ui.invoke_use_store_template(SharedString::from("science-lab-virtio"));
+        assert_eq!(ui.get_active_tab(), 1);
+        assert_eq!(ui.get_wizard_display_mode(), 1);
+        assert_eq!(ui.get_wizard_network_mode(), 1);
+
+        // 8. R5 telemetry export & R3 runtime assurance monitors + violation badge/toast
+        assert_eq!(ui.get_assurance_monitors().row_count(), 4);
+        assert!(!ui.get_assurance_has_violation());
+        ui.invoke_export_telemetry(SharedString::from("9e4b2c10-1a2b-4c3d-8e4f-104088ab0003"));
+        assert!(!ui.get_status_is_error(), "{}", ui.get_status_message());
+        assert!(ui
+            .get_status_message()
+            .contains("Exported 5 telemetry records"));
+
+        let mut violated_backend = MockVmmBackend::with_sample_vms();
+        violated_backend.simulate_violation("HYP001");
+        let ui2 = MainWindow::new().expect("second window");
+        let _st2 = wire_ui(
+            &ui2,
+            true,
+            Box::new(violated_backend),
+            default_mock_templates(),
+        );
+        assert!(ui2.get_assurance_has_violation());
+        assert!(ui2.get_status_is_error());
+        assert!(ui2.get_status_message().contains("HYP001"));
+        let mut saw_nat_violated = false;
+        let mut saw_iso_clean = false;
+        for i in 0..ui2.get_vms().row_count() {
+            let v = ui2.get_vms().row_data(i).unwrap();
+            if v.network_mode == "nat" {
+                assert!(v.assurance_violated);
+                saw_nat_violated = true;
+            } else if v.network_mode == "isolated" {
+                assert!(!v.assurance_violated);
+                saw_iso_clean = true;
+            }
+        }
+        assert!(saw_nat_violated && saw_iso_clean);
     }
 }

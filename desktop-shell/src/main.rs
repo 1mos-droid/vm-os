@@ -3,6 +3,7 @@
 //! Combines a Smithay 0.7 Wayland compositor with a lightweight software-rendered Slint
 //! Top Context Rail and `Super`-key Action Deck targeting <100 MB total RAM usage.
 
+use desktop_shell::apps::{discover_apps, AppDisplayMode, AppManifest, APPS_DIR};
 use desktop_shell::compositor::{accept_pending_clients, HyperShellState};
 use desktop_shell::layout::{Rect, SnapZone, TOP_RAIL_HEIGHT_PX};
 use desktop_shell::origin::{Rgb, WindowOrigin};
@@ -10,8 +11,11 @@ use desktop_shell::sys_status::SystemStatus;
 use desktop_shell::theme::{load_theme_or_fallback, parse_hex_rgb, resolve_theme_path, ThemeFile};
 use desktop_shell::vmm_bridge::{
     format_capture_bytes, launch_environment_preset, network_badge_label, reclaim_idle_ram,
-    CaptureSummary, EnvironmentPreset, MockShellVmmBridge, ShellVmmBridge, SnapshotSummary,
-    UnixVmmBridge, VmSummary, DEFAULT_VMM_SOCKET,
+    AssuranceMonitorSummary, CaptureSummary, EnvironmentPreset, MockShellVmmBridge, ShellVmmBridge,
+    SnapshotSummary, UnixVmmBridge, VmSummary, DEFAULT_VMM_SOCKET,
+};
+use desktop_shell::vsock_bridge::{
+    accept_pending_vsock_clients, VsockWaylandListener, DEFAULT_VSOCK_CID_MAP_PATH,
 };
 use slint::{Color, ModelRc, SharedString, VecModel};
 #[cfg(feature = "winit")]
@@ -102,12 +106,64 @@ struct ShellRuntime {
     compositor: HyperShellState,
     bridge: Box<dyn ShellVmmBridge>,
     mock_mode: bool,
+    wayland_socket_name: Option<String>,
+    apps: Vec<AppManifest>,
     vms: Vec<VmSummary>,
     snapshots: Vec<SnapshotSummary>,
     captures: Vec<CaptureSummary>,
+    monitors: Vec<AssuranceMonitorSummary>,
     vmm_connected: bool,
     vmm_error: Option<String>,
     sys: SystemStatus,
+}
+
+/// Create + start a Space from an installed declarative app manifest (F12).
+///
+/// The clipboard policy is registered with the compositor *before* the managed window
+/// exists so guest Wayland clients bridged over `virtio-vsock` inherit it immediately.
+fn launch_app_manifest(
+    st: &mut ShellRuntime,
+    app_id: &str,
+    force_disposable: bool,
+) -> Result<(VmSummary, AppManifest), String> {
+    let app = st
+        .apps
+        .iter()
+        .find(|a| a.app_id == app_id)
+        .cloned()
+        .ok_or_else(|| format!("app manifest '{app_id}' is not installed"))?;
+    let created = st.bridge.create_vm(
+        &app.display_name,
+        &app.base_image_id,
+        app.resources.vcpu_count,
+        app.resources.ram_mib,
+        &app.network_mode,
+        app.disposable || force_disposable,
+    )?;
+    st.compositor
+        .set_vm_clipboard_policy(&created.vm_id, app.clipboard_policy);
+    let vm = st.bridge.start_vm(&created.vm_id)?;
+    let origin = WindowOrigin::Vm {
+        vm_id: vm.vm_id.clone(),
+        vm_name: vm.name.clone(),
+        network_mode: vm.network_mode.clone(),
+        disposable: vm.disposable,
+    };
+    let spawn_rect = Rect::new(220, TOP_RAIL_HEIGHT_PX + 70, 620, 420);
+    let wid = st.compositor.register_managed_window(
+        &app.display_name,
+        &app.app_id,
+        origin,
+        spawn_rect,
+        None,
+    );
+    let zone = match app.display_mode {
+        AppDisplayMode::Full => SnapZone::FullWorkspace,
+        AppDisplayMode::Seamless => SnapZone::RightHalf,
+    };
+    st.compositor.snap_window(wid, zone, Instant::now());
+    st.compositor.active_space_key = vm.vm_id.clone();
+    Ok((vm, app))
 }
 
 fn rgb_to_slint(c: Rgb) -> Color {
@@ -165,12 +221,27 @@ fn hex_to_slint(hex: &str) -> Color {
     Color::from_rgb_u8(148, 163, 184)
 }
 
+fn vm_affected_by_violation(vm: &VmSummary, monitors: &[AssuranceMonitorSummary]) -> bool {
+    monitors.iter().any(|m| {
+        if !m.is_violated() {
+            return false;
+        }
+        match m.id.as_str() {
+            "HYP001" => vm.network_mode == "nat",
+            _ => true,
+        }
+    })
+}
+
 fn sync_shell_ui(ui: &HyperShellWindow, rt: &mut ShellRuntime) {
     match rt.bridge.list_vms() {
         Ok(vms) => {
             rt.vms = vms;
             rt.vmm_connected = true;
             rt.vmm_error = None;
+            if let Ok(monitors) = rt.bridge.assurance_status() {
+                rt.monitors = monitors;
+            }
             let mut snaps = Vec::new();
             let mut caps = Vec::new();
             for vm in &rt.vms {
@@ -191,6 +262,24 @@ fn sync_shell_ui(ui: &HyperShellWindow, rt: &mut ShellRuntime) {
     }
     ui.set_vmm_connected(rt.vmm_connected);
     ui.set_vmm_error(SharedString::from(rt.vmm_error.as_deref().unwrap_or("")));
+
+    let violated_ids: Vec<&str> = rt
+        .monitors
+        .iter()
+        .filter(|m| m.is_violated())
+        .map(|m| m.id.as_str())
+        .collect();
+    ui.set_assurance_has_violation(!violated_ids.is_empty());
+    if !violated_ids.is_empty() {
+        ui.set_rail_toast_error(true);
+        ui.set_rail_toast(SharedString::from(format!(
+            "Assurance violation ({}): host failed closed. Restart vmm-daemon after inspection.",
+            violated_ids.join(", ")
+        )));
+    } else {
+        ui.set_rail_toast_error(false);
+    }
+
     rt.sys = SystemStatus::read(rt.mock_mode, Some(&rt.sys));
 
     // Sync Top Context Rail VM Space pills
@@ -208,6 +297,7 @@ fn sync_shell_ui(ui: &HyperShellWindow, rt: &mut ShellRuntime) {
                 .captures
                 .iter()
                 .any(|c| c.vm_id == vm.vm_id && c.state == "running");
+            let assurance_violated = vm_affected_by_violation(vm, &rt.monitors);
             SpacePill {
                 vm_id: SharedString::from(vm.vm_id.as_str()),
                 name: SharedString::from(vm.name.as_str()),
@@ -215,6 +305,7 @@ fn sync_shell_ui(ui: &HyperShellWindow, rt: &mut ShellRuntime) {
                 network_badge: SharedString::from(network_badge_label(&vm.network_mode)),
                 disposable: vm.disposable,
                 capturing,
+                assurance_violated,
                 accent: rgb_to_slint(origin.accent_color()),
                 active: rt.compositor.active_space_key == vm.vm_id,
                 running: vm.state == "running",
@@ -325,7 +416,7 @@ fn sync_shell_ui(ui: &HyperShellWindow, rt: &mut ShellRuntime) {
     let entries: Vec<DeckResultItem> = rt
         .compositor
         .action_deck
-        .filtered_entries(&rt.vms)
+        .filtered_entries_with_apps(&rt.vms, &rt.apps)
         .into_iter()
         .map(|e| DeckResultItem {
             entry_id: SharedString::from(e.id),
@@ -492,9 +583,32 @@ fn wire_shell(ui: &HyperShellWindow, rt: Rc<RefCell<ShellRuntime>>) {
         let rt = Rc::clone(&rt);
         ui.on_launch_preset(move |preset_id| {
             if let Some(ui) = ui_weak.upgrade() {
+                if let Some(app_id) = preset_id.as_str().strip_prefix("app-manifest:") {
+                    let force_disp = ui.get_deck_launch_disposable();
+                    let mut st = rt.borrow_mut();
+                    match launch_app_manifest(&mut st, app_id, force_disp) {
+                        Ok((vm, app)) => {
+                            st.compositor.action_deck.close();
+                            ui.set_deck_launch_disposable(false);
+                            ui.set_rail_toast(SharedString::from(format!(
+                                "Launched {} ({} MiB · clip:{}{})",
+                                app.display_name,
+                                vm.ram_mib,
+                                app.clipboard_policy.as_str(),
+                                if vm.disposable { " · Disposable" } else { "" }
+                            )));
+                        }
+                        Err(err) => {
+                            ui.set_rail_toast(SharedString::from(format!("Launch failed: {err}")));
+                        }
+                    }
+                    sync_shell_ui(&ui, &mut st);
+                    return;
+                }
                 let preset = match preset_id.as_str() {
                     "disposable-browser" => EnvironmentPreset::DisposableBrowser,
                     "work-pod" => EnvironmentPreset::WorkPod,
+                    "science-lab" => EnvironmentPreset::ScienceLab,
                     _ => EnvironmentPreset::OfflineVault,
                 };
                 let force_disp = if ui.get_deck_launch_disposable() {
@@ -704,16 +818,39 @@ fn wire_shell(ui: &HyperShellWindow, rt: Rc<RefCell<ShellRuntime>>) {
     // Activate an Action Deck search entry
     {
         let ui_weak = ui.as_weak();
+        let rt = Rc::clone(&rt);
         ui.on_activate_deck_entry(move |entry_id| {
             if let Some(ui) = ui_weak.upgrade() {
                 let id = entry_id.as_str();
                 if let Some(preset) = id.strip_prefix("preset:") {
                     ui.invoke_launch_preset(SharedString::from(preset));
+                } else if id.starts_with("app-manifest:") {
+                    ui.invoke_launch_preset(SharedString::from(id));
                 } else if let Some(vm_id) = id.strip_prefix("vm:") {
                     ui.invoke_activate_space(SharedString::from(vm_id));
                     ui.invoke_toggle_action_deck();
                 } else if id == "app:reclaim" {
                     ui.invoke_reclaim_ram_clicked();
+                    ui.invoke_toggle_action_deck();
+                } else if id == "app:vm-studio" {
+                    let (mock_mode, wl_sock) = {
+                        let st = rt.borrow();
+                        (st.mock_mode, st.wayland_socket_name.clone())
+                    };
+                    if !mock_mode && std::path::Path::new("/usr/bin/vm-control-ui").is_file() {
+                        let mut cmd = std::process::Command::new("/usr/bin/vm-control-ui");
+                        if let Some(ref sock) = wl_sock {
+                            cmd.env("WAYLAND_DISPLAY", sock);
+                        }
+                        match cmd.spawn() {
+                            Ok(_) => ui.set_rail_toast(SharedString::from("Launched VM Studio")),
+                            Err(e) => ui.set_rail_toast(SharedString::from(format!(
+                                "Failed to launch VM Studio: {e}"
+                            ))),
+                        }
+                    } else {
+                        ui.set_rail_toast(SharedString::from("Opened VM Studio"));
+                    }
                     ui.invoke_toggle_action_deck();
                 } else {
                     ui.set_rail_toast(SharedString::from(format!("Opened {id}")));
@@ -862,6 +999,23 @@ fn should_use_kms(cli: &ShellCli) -> Result<bool, String> {
     }
 }
 
+/// Bind the host `AF_VSOCK` guest-Wayland listener (port 5000) unless running in mock mode.
+///
+/// Failure is non-fatal (e.g. `vhost_vsock` not loaded): the host desktop keeps working and
+/// guest windows simply cannot attach until the module is available.
+fn bind_vsock_listener(cli: &ShellCli) -> Option<VsockWaylandListener> {
+    if cli.mock {
+        return None;
+    }
+    match VsockWaylandListener::bind_default() {
+        Ok(l) => Some(l),
+        Err(err) => {
+            eprintln!("desktop-shell: guest Wayland vsock bridge disabled: {err}");
+            None
+        }
+    }
+}
+
 #[cfg(feature = "kms-direct")]
 fn run_kms_shell(
     cli: ShellCli,
@@ -873,6 +1027,7 @@ fn run_kms_shell(
 
     let (display, mut compositor) = HyperShellState::new(out_w as i32, out_h as i32)?;
     let listener = HyperShellState::bind_socket(cli.wayland_socket.as_deref()).ok();
+    let vsock_listener = bind_vsock_listener(&cli);
 
     let mut bridge = build_bridge(&cli);
     if cli.mock {
@@ -881,15 +1036,22 @@ fn run_kms_shell(
         }
     }
 
+    let wayland_socket_name = listener
+        .as_ref()
+        .and_then(|l| l.socket_name())
+        .map(|s| s.to_string_lossy().into_owned());
     let ui = HyperShellWindow::new()?;
     apply_theme_to_ui(&ui, &theme_outcome.theme);
     let rt = Rc::new(RefCell::new(ShellRuntime {
         compositor,
         bridge,
         mock_mode: cli.mock,
+        wayland_socket_name,
+        apps: discover_apps(std::path::Path::new(APPS_DIR), cli.mock),
         vms: Vec::new(),
         snapshots: Vec::new(),
         captures: Vec::new(),
+        monitors: Vec::new(),
         vmm_connected: true,
         vmm_error: None,
         sys: SystemStatus::read(cli.mock, None),
@@ -922,6 +1084,16 @@ fn run_kms_shell(
             if let Some(ref sock) = listener {
                 let mut dh = disp.borrow().handle();
                 accept_pending_clients(sock, &mut dh, None);
+            }
+            if let Some(ref vsock) = vsock_listener {
+                let mut dh = disp.borrow().handle();
+                accept_pending_vsock_clients(
+                    vsock,
+                    std::path::Path::new(DEFAULT_VSOCK_CID_MAP_PATH),
+                    &st.vms,
+                    &st.compositor.vm_clipboard_policies,
+                    &mut dh,
+                );
             }
             let _ = disp.borrow_mut().dispatch_clients(&mut st.compositor);
             if st.compositor.tick_transitions(now) > 0 {
@@ -957,6 +1129,7 @@ fn run_winit_shell(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let (display, mut compositor) = HyperShellState::new(1280, 760)?;
     let listener = HyperShellState::bind_socket(cli.wayland_socket.as_deref()).ok();
+    let vsock_listener = bind_vsock_listener(&cli);
 
     let mut bridge = build_bridge(&cli);
     if cli.mock {
@@ -965,15 +1138,22 @@ fn run_winit_shell(
         }
     }
 
+    let wayland_socket_name = listener
+        .as_ref()
+        .and_then(|l| l.socket_name())
+        .map(|s| s.to_string_lossy().into_owned());
     let ui = HyperShellWindow::new()?;
     apply_theme_to_ui(&ui, &theme_outcome.theme);
     let rt = Rc::new(RefCell::new(ShellRuntime {
         compositor,
         bridge,
         mock_mode: cli.mock,
+        wayland_socket_name,
+        apps: discover_apps(std::path::Path::new(APPS_DIR), cli.mock),
         vms: Vec::new(),
         snapshots: Vec::new(),
         captures: Vec::new(),
+        monitors: Vec::new(),
         vmm_connected: true,
         vmm_error: None,
         sys: SystemStatus::read(cli.mock, None),
@@ -994,6 +1174,16 @@ fn run_winit_shell(
             if let Some(ref sock) = listener {
                 let mut dh = display.borrow().handle();
                 accept_pending_clients(sock, &mut dh, None);
+            }
+            if let Some(ref vsock) = vsock_listener {
+                let mut dh = display.borrow().handle();
+                accept_pending_vsock_clients(
+                    vsock,
+                    std::path::Path::new(DEFAULT_VSOCK_CID_MAP_PATH),
+                    &st.vms,
+                    &st.compositor.vm_clipboard_policies,
+                    &mut dh,
+                );
             }
             let _ = display.borrow_mut().dispatch_clients(&mut st.compositor);
             if st.compositor.tick_transitions(Instant::now()) > 0 {
@@ -1052,6 +1242,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if let Some(ref sock) = listener {
             let _ = accept_pending_clients(sock, &mut dh, Some(WindowOrigin::Host));
         }
+        if let Some(ref vsock) = bind_vsock_listener(&cli) {
+            let vms = bridge.list_vms().unwrap_or_default();
+            let _ = accept_pending_vsock_clients(
+                vsock,
+                std::path::Path::new(DEFAULT_VSOCK_CID_MAP_PATH),
+                &vms,
+                &compositor.vm_clipboard_policies,
+                &mut dh,
+            );
+        }
         let _ = display.dispatch_clients(&mut compositor);
         return Ok(());
     }
@@ -1108,9 +1308,12 @@ mod tests {
             compositor,
             bridge,
             mock_mode: true,
+            wayland_socket_name: None,
+            apps: desktop_shell::apps::default_mock_apps(),
             vms,
             snapshots: Vec::new(),
             captures: Vec::new(),
+            monitors: Vec::new(),
             vmm_connected: true,
             vmm_error: None,
             sys: SystemStatus::read(true, None),
@@ -1195,6 +1398,35 @@ mod tests {
         ui.invoke_delete_snapshot_action(snap_row.vm_id, snap_row.snapshot_id);
         assert_eq!(ui.get_selected_snapshots().row_count(), 1);
 
+        // Declarative app manifest (F12): Action Deck entry -> create + start Space with
+        // compositor clipboard policy registered for the new VM origin.
+        let pills_before = ui.get_space_pills().row_count();
+        ui.invoke_activate_deck_entry(SharedString::from("app-manifest:disposable-browser"));
+        assert!(
+            ui.get_rail_toast().contains("clip:"),
+            "{}",
+            ui.get_rail_toast()
+        );
+        assert_eq!(ui.get_space_pills().row_count(), pills_before + 1);
+        {
+            let st = rt.borrow();
+            let active = st.compositor.active_space_key.clone();
+            let launched = st.vms.iter().find(|v| v.vm_id == active).unwrap();
+            assert_eq!(launched.state, "running");
+            let expected = st
+                .apps
+                .iter()
+                .find(|a| a.app_id == "disposable-browser")
+                .unwrap()
+                .clipboard_policy;
+            assert_eq!(
+                st.compositor.vm_clipboard_policies.get(&active).copied(),
+                Some(expected)
+            );
+        }
+        ui.invoke_launch_preset(SharedString::from("app-manifest:not-installed"));
+        assert!(ui.get_rail_toast().contains("not installed"));
+
         // Verify non-root / SO_PEERCRED / missing-daemon socket error propagates cleanly to shell banner
         struct FailingBridge;
         impl ShellVmmBridge for FailingBridge {
@@ -1248,6 +1480,9 @@ mod tests {
             fn delete_capture(&mut self, _: &str, _: &str) -> Result<(), String> {
                 Err("disconnected".into())
             }
+            fn assurance_status(&mut self) -> Result<Vec<AssuranceMonitorSummary>, String> {
+                Err("disconnected".into())
+            }
         }
 
         let (_d2, c2) = HyperShellState::new(1280, 760).unwrap();
@@ -1256,9 +1491,12 @@ mod tests {
             compositor: c2,
             bridge: Box::new(FailingBridge),
             mock_mode: false,
+            wayland_socket_name: None,
+            apps: Vec::new(),
             vms: Vec::new(),
             snapshots: Vec::new(),
             captures: Vec::new(),
+            monitors: Vec::new(),
             vmm_connected: true,
             vmm_error: None,
             sys: SystemStatus::read(true, None),
@@ -1267,6 +1505,42 @@ mod tests {
         assert!(!err_ui.get_vmm_connected());
         assert!(err_ui.get_vmm_error().contains("SO_PEERCRED"));
         assert!(err_ui.get_vmm_error().contains("hyperos"));
+
+        // S3: Search "science" in Action Deck and launch Science Lab preset
+        ui.invoke_toggle_action_deck();
+        ui.invoke_deck_query_changed(SharedString::from("science"));
+        assert!(ui.get_deck_results().row_count() >= 1);
+        ui.invoke_launch_preset(SharedString::from("science-lab"));
+        assert!(!ui.get_action_deck_visible());
+        // 3 seeded + Offline Vault preset + disposable-browser app manifest + Science Lab
+        assert_eq!(ui.get_space_pills().row_count(), 6);
+
+        // R3: Assurance monitor violation surfaces danger toast, top-bar badge, and Space pill indicator
+        let (_d3, c3) = HyperShellState::new(1280, 760).unwrap();
+        let mut vio_bridge = MockShellVmmBridge::with_sample_spaces();
+        vio_bridge.simulate_violation("HYP001");
+        let vio_ui = HyperShellWindow::new().unwrap();
+        let vio_rt = Rc::new(RefCell::new(ShellRuntime {
+            compositor: c3,
+            bridge: Box::new(vio_bridge),
+            mock_mode: true,
+            wayland_socket_name: None,
+            apps: Vec::new(),
+            vms: Vec::new(),
+            snapshots: Vec::new(),
+            captures: Vec::new(),
+            monitors: Vec::new(),
+            vmm_connected: true,
+            vmm_error: None,
+            sys: SystemStatus::read(true, None),
+        }));
+        wire_shell(&vio_ui, vio_rt);
+        assert!(vio_ui.get_assurance_has_violation());
+        assert!(vio_ui.get_rail_toast_error());
+        assert!(vio_ui.get_rail_toast().contains("HYP001"));
+        assert!((0..vio_ui.get_space_pills().row_count())
+            .filter_map(|i| vio_ui.get_space_pills().row_data(i))
+            .any(|p| p.assurance_violated));
 
         // Verify C4 data-only JSON themes (Obsidian + Daylight) & origin color isolation
         let obsidian =

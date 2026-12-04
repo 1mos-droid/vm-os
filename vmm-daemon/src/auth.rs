@@ -9,6 +9,57 @@ use std::fs;
 /// Group whose members may use the control socket.
 pub const CONTROL_GROUP: &str = "hyperos";
 
+/// Group granting access to `/dev/kvm` for unprivileged per-VM `crosvm` children (A2).
+pub const KVM_GROUP: &str = "kvm";
+
+/// Base UID/GID for per-VM unprivileged `crosvm` execution (`ARCHITECTURE.md` A2: 61000..=61254).
+pub const CROSVM_UID_BASE: u32 = 61_000;
+/// Maximum inclusive UID/GID for per-VM unprivileged `crosvm` execution.
+pub const CROSVM_UID_MAX: u32 = 61_254;
+
+/// Look up the `kvm` group GID from `/etc/group`.
+pub fn lookup_kvm_gid() -> Option<u32> {
+    fs::read_to_string("/etc/group")
+        .ok()
+        .and_then(|text| lookup_group_gid(&text, KVM_GROUP))
+}
+
+/// Allocates unique per-VM UID/GID pairs from `61000..=61254` (never 0).
+#[derive(Debug, Default)]
+pub struct VmUidAllocator {
+    used_slots: std::collections::HashSet<u8>,
+}
+
+impl VmUidAllocator {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Allocate the lowest available UID/GID in `61000..=61254`. Returns `None` if exhausted.
+    pub fn allocate(&mut self) -> Option<u32> {
+        for slot in 0u8..=254 {
+            if self.used_slots.insert(slot) {
+                let uid = CROSVM_UID_BASE + u32::from(slot);
+                debug_assert!(uid != 0 && (CROSVM_UID_BASE..=CROSVM_UID_MAX).contains(&uid));
+                return Some(uid);
+            }
+        }
+        None
+    }
+
+    /// Release a previously allocated UID/GID back to the pool.
+    pub fn release(&mut self, uid: u32) {
+        if (CROSVM_UID_BASE..=CROSVM_UID_MAX).contains(&uid) {
+            let slot = (uid - CROSVM_UID_BASE) as u8;
+            self.used_slots.remove(&slot);
+        }
+    }
+
+    pub fn active_count(&self) -> usize {
+        self.used_slots.len()
+    }
+}
+
 /// Who may connect to the control socket.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PeerPolicy {
@@ -107,5 +158,23 @@ mod tests {
         let root_only = PeerPolicy::uid_only(0);
         assert!(root_only.allows(0, 0, &[]));
         assert!(!root_only.allows(1000, 970, &[970]));
+    }
+
+    #[test]
+    fn vm_uid_allocator_uses_unprivileged_range_and_reclaims() {
+        let mut alloc = VmUidAllocator::new();
+        let mut seen = std::collections::HashSet::new();
+        for expected in CROSVM_UID_BASE..=CROSVM_UID_MAX {
+            let uid = alloc.allocate().expect("slot available");
+            assert_eq!(uid, expected);
+            assert_ne!(uid, 0);
+            assert!(seen.insert(uid));
+        }
+        assert_eq!(alloc.active_count(), 255);
+        assert_eq!(alloc.allocate(), None);
+
+        alloc.release(61_010);
+        assert_eq!(alloc.active_count(), 254);
+        assert_eq!(alloc.allocate(), Some(61_010));
     }
 }

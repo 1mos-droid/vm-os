@@ -82,6 +82,16 @@ for tool in busybox mount umount blkid sfdisk partx btrfs mkfs.btrfs; do
     find_and_enqueue_tool "$tool"
 done
 
+# Stage dm-verity tools automatically when built into the target image (B5 verified boot).
+for opt_tool in veritysetup dmsetup; do
+    for dir in bin sbin usr/bin usr/sbin; do
+        if [ -e "$TARGET_DIR/$dir/$opt_tool" ] || [ -L "$TARGET_DIR/$dir/$opt_tool" ]; then
+            enqueue_rel "$dir/$opt_tool"
+            break
+        fi
+    done
+done
+
 # Iteratively copy staged files, symlink targets, PT_INTERP loaders, and NEEDED libraries.
 while [ -s "$QUEUE" ]; do
     mv "$QUEUE" "$BATCH"

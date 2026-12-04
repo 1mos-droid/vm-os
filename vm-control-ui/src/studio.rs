@@ -230,6 +230,30 @@ pub fn default_store_catalog(installed_image_ids: &[String]) -> Vec<StoreTemplat
             status: TemplateStatus::Available,
             progress_pct: 0,
         },
+        StoreTemplate {
+            image_id: "science-lab-virtio".into(),
+            title: "Science Lab".into(),
+            summary: "NumPy, SciPy, SymPy, Matplotlib, JupyterLab, GMAT, OpenMDAO, CEA & WorldWind Web (Full desktop, NAT internet-only)."
+                .into(),
+            download_mb: 680,
+            logical_disk_gib: 8,
+            recommended_profile: MemoryProfile::Heavy,
+            recommended_network: NetworkPreset::SafeWeb,
+            status: TemplateStatus::Available,
+            progress_pct: 0,
+        },
+        StoreTemplate {
+            image_id: "analysis-space-virtio".into(),
+            title: "Telemetry Analysis Space".into(),
+            summary: "NASA Open MCT & Telemanom reading exported telemetry and pcaps via read-only shared folder."
+                .into(),
+            download_mb: 420,
+            logical_disk_gib: 6,
+            recommended_profile: MemoryProfile::Standard,
+            recommended_network: NetworkPreset::OfflineVault,
+            status: TemplateStatus::Available,
+            progress_pct: 0,
+        },
     ];
 
     for item in &mut items {

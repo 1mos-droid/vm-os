@@ -1,6 +1,6 @@
 # Declarative VM App Manifest (`app-manifest.json`) — Draft Proposal
 
-**Status:** Proposal / Draft (F12). **This document is NOT an `ARCHITECTURE.md` contract change.** It captures the design for declarative VM application templates so the maintainer can review security boundaries and IPC extensions before approving promotion into `ARCHITECTURE.md`.
+**Status:** Implemented client-side (`vm-control-ui/src/apps.rs`, `desktop-shell/src/apps.rs`, `scripts/install-app-manifest.py`, `guest-images/apps/*`, `/var/lib/hyperos/apps/`) with compositor `clipboard_policy` enforcement; daemon-side `launch_app` RPC integration remains a future `ARCHITECTURE.md` contract proposal. **This document is NOT an `ARCHITECTURE.md` contract change.** It captures the design for declarative VM application templates so the maintainer can review security boundaries and IPC extensions before approving daemon promotion into `ARCHITECTURE.md`.
 
 ---
 

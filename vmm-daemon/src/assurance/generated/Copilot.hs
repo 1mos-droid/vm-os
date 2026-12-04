@@ -25,6 +25,9 @@ ram_budget_mib = extern "ram_budget_mib" Nothing
 largest_capture_bytes :: Stream (Int64)
 largest_capture_bytes = extern "largest_capture_bytes" Nothing
 
+crosvm_root_processes :: Stream (Int64)
+crosvm_root_processes = extern "crosvm_root_processes" Nothing
+
 -- | HYP001
 --   @
 --   host shall always satisfy nat_spaces_lan_blocked = nat_spaces_running
@@ -45,6 +48,13 @@ propHYP002 = (PTLTL.alwaysBeen (reserved_ram_mib <= ram_budget_mib))
 --   @
 propHYP003 :: Stream Bool
 propHYP003 = (PTLTL.alwaysBeen (largest_capture_bytes <= 268435456))
+
+-- | HYP004
+--   @
+--   host shall always satisfy crosvm_root_processes = 0
+--   @
+propHYP004 :: Stream Bool
+propHYP004 = (PTLTL.alwaysBeen (crosvm_root_processes == 0))
 
 -- | Clock that increases in one-unit steps.
 clock :: Stream Int64
@@ -70,6 +80,7 @@ spec = do
   trigger "handlerHYP001" (not propHYP001) []
   trigger "handlerHYP002" (not propHYP002) []
   trigger "handlerHYP003" (not propHYP003) []
+  trigger "handlerHYP004" (not propHYP004) []
 
 main :: IO ()
 main = reify spec >>= compile "monitor"

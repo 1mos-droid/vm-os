@@ -17,6 +17,7 @@ pub struct HyperosSample {
     pub reserved_ram_mib: i64,
     pub ram_budget_mib: i64,
     pub largest_capture_bytes: i64,
+    pub crosvm_root_processes: i64,
 }
 
 /// A monitored requirement. `REQUIREMENTS[i]` is reported by bit `i` of the shim.
@@ -26,7 +27,7 @@ pub struct Requirement {
     pub fretish: &'static str,
 }
 
-pub const REQUIREMENTS: [Requirement; 3] = [
+pub const REQUIREMENTS: [Requirement; 4] = [
     Requirement {
         id: "HYP001",
         fretish: "host shall always satisfy nat_spaces_lan_blocked = nat_spaces_running",
@@ -38,6 +39,10 @@ pub const REQUIREMENTS: [Requirement; 3] = [
     Requirement {
         id: "HYP003",
         fretish: "host shall always satisfy largest_capture_bytes <= 268435456",
+    },
+    Requirement {
+        id: "HYP004",
+        fretish: "host shall always satisfy crosvm_root_processes = 0",
     },
 ];
 
@@ -98,6 +103,7 @@ mod tests {
                 reserved_ram_mib: 2048,
                 ram_budget_mib: 3328,
                 largest_capture_bytes: 268_435_456,
+                crosvm_root_processes: 0,
             },
             HyperosSample {
                 nat_spaces_running: 0,
@@ -105,6 +111,7 @@ mod tests {
                 reserved_ram_mib: 3328,
                 ram_budget_mib: 3328,
                 largest_capture_bytes: 24,
+                crosvm_root_processes: 0,
             },
         ];
         for s in &trace {

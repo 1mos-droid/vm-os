@@ -28,7 +28,13 @@ does on a violation.
    table against `host.json`).
 4. Commit the regenerated files. CI fails if they don't match the requirements.
 
-## Not done yet
+## Realizability & consistency checking
 
-- FRET realizability and consistency checking (needs the Kind 2 or JKind solver).
-- "No crosvm process runs as UID 0" (waits for A2).
+`assurance/tools/check_realizability.py` verifies with Z3 (`z3 -in`) that:
+
+- `requirements/host.json` and `requirements/host.fcs.json` match across every variable and `HYP001`–`HYP004` formula;
+- all four invariants are jointly satisfiable on multi-step active traces;
+- universal 2-player realizability (`forall env exists sys`) holds initially and inductively across fail-closed steps;
+- each invariant is non-vacuous and independently falsifiable within non-negative host bounds.
+
+CI (`.github/workflows/assurance.yml`) runs `check_realizability.py` alongside monitor regeneration, and `scripts/validate-configs.sh` runs it whenever `z3` is installed.

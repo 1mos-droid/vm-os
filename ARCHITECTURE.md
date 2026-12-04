@@ -75,10 +75,9 @@ display/session integration; packaging them is open work.
   accept UID 0 only. The first UI integration is a trusted local root client;
   do not expose the socket to unprivileged users or forward it over TCP. A later
   unprivileged GUI needs an explicit authorization design and contract change.
-* Current behavior: crosvm children are spawned by the root daemon and keep
-  root as their main-process identity; only crosvm's own jail (pivot-root,
-  seccomp when policies are installed) restricts them. There is no unprivileged
-  crosvm user yet.
+* Each running VM's `crosvm` child runs under a dedicated unprivileged UID/GID
+  from `61000`–`61254` (with `kvm` as its sole supplementary group), never UID 0,
+  while retaining crosvm's jail (`--pivot-root`) and seccomp policies.
 * Only unlink an existing socket after proving no daemon owns it; serialize
   daemon startup. Serialize mutations per VM and storage allocation globally.
   Never interpolate request values into a shell. Canonicalize and validate image
@@ -210,11 +209,11 @@ service formats disks on boot. A failed data mount blocks daemon startup.
 
 ## Contract v2 additions (approved 2026-11-22)
 
-**Implementation status:** A1 (NAT), A3 (socket authorization) and A4 (disposable
-VMs, snapshot and capture methods, storage layout) are implemented in
-`vmm-daemon`. A2 (unprivileged crosvm) is not yet. Where a v1 section above
-disagrees with an implemented item here (for example socket modes, the VM
-object's key count, or `/var/lib/hyperos` permissions), this section wins.
+**Implementation status:** A1 (NAT), A2 (unprivileged crosvm), A3 (socket
+authorization) and A4 (disposable VMs, snapshot and capture methods, storage
+layout) are implemented in `vmm-daemon`. Where a v1 section above disagrees with
+an implemented item here (for example socket modes, the VM object's key count,
+or `/var/lib/hyperos` permissions), this section wins.
 
 This section is the A0 step of [`docs/REVIEW_FIXES.md`](docs/REVIEW_FIXES.md).
 Everything above describes v1 as implemented. Once approved, implementers code
@@ -247,6 +246,9 @@ types, no implicit defaults, error format, atomic commit) apply unchanged.
 * The per-VM disk, TAP and control socket are owned by that UID for the life of
   the process and returned to `root` on stop. crosvm's jail and seccomp remain
   enabled. A daemon restart reaps orphans before reallocating UIDs.
+* `vmm-daemon` publishes active `vsock_cid` → `vm_id` bindings atomically to
+  `/run/hyperos/vsock-cids.json` (`root:hyperos 0640`, no host paths) so
+  `desktop-shell` attributes `virtio-vsock` Wayland clients cleanly by peer CID.
 
 ### NAT semantics (A1)
 
@@ -357,12 +359,14 @@ stale (`.github/workflows/assurance.yml`).
 | HYP001 | `host shall always satisfy nat_spaces_lan_blocked = nat_spaces_running` | Every running or paused `nat` Space's nftables table still equals the kernel's own listing recorded right after it was installed |
 | HYP002 | `host shall always satisfy reserved_ram_mib <= ram_budget_mib` | Maximum RAM of running and paused Spaces vs `MemTotal − 768 MiB` |
 | HYP003 | `host shall always satisfy largest_capture_bytes <= 268435456` | Largest capture this daemon has written |
+| HYP004 | `host shall always satisfy crosvm_root_processes = 0` | Every running or paused Space's `crosvm` process has non-zero real, effective, saved, and filesystem UIDs (`61000`–`61254`) |
 
 FRET formalises each as `H(P)`: P has held at every sample so far. The daemon
 samples after every request and every 2 seconds. A violation is therefore
 permanent for the life of the daemon process, and the daemon **fails closed**:
 
 * HYP001: every `nat` Space whose table changed is stopped (hard power-off).
+* HYP004: every Space whose `crosvm` process reports UID 0 is stopped (hard power-off).
 * Any violation: `create_vm`, `start_vm` (including resume) and `start_capture`
   return `-32006` naming the requirement, until vmm-daemon is restarted. Stop,
   list, snapshot and delete operations keep working.
@@ -371,9 +375,22 @@ permanent for the life of the daemon process, and the daemon **fails closed**:
 | Method | params object | result |
 | --- | --- | --- |
 | `assurance_status` | `{}` | `{"monitors": [{"id": string, "requirement": string, "state": "ok" \| "violated"}, ...]}` in the order above |
+| `export_telemetry` | `{"vm_id": uuid}` | Telemetry export object |
 
-Planned: "no crosvm process runs as UID 0" once A2 lands (today it would always
-fire).
+Telemetry export object (all keys required):
+
+```json
+{"export_id":"9a4b2c1d-5e6f-4a7b-8c9d-0e1f2a3b4c5d","vm_id":"b6f51eed-8dc7-47f6-a8e7-81b6ae783a21","created_at":"2026-11-23T00:00:00Z","bytes":512,"records":5}
+```
+
+* `export_telemetry` is read-only with respect to VM state and continues to work
+  even after a runtime assurance violation so analysts can inspect the host.
+* The daemon writes structured JSON Lines (VM state/balloon target, process CPU
+  and RSS from `/proc/<pid>`, TAP byte/packet counters from `/sys/class/net`,
+  capture summaries, and assurance monitor states) atomically to
+  `/var/lib/hyperos/captures/<vm_id>/<export_id>.jsonl`, owned by
+  `root:hyperos` mode `0640`. Clients receive only `export_id`, never a host
+  path, and no network listener is opened on the host.
 
 ## Build, boot and acceptance
 
@@ -404,27 +421,37 @@ UEFI and legacy BIOS:
 | 2 | 512 MiB | read-only EROFS root (LZ4HC, dedupe) | PARTUUID `48595045-0000-4000-8000-000000000002` |
 | 3 | 512 MiB | Btrfs data, mounted at `/var/lib/hyperos` | label `HYPEROS_DATA` |
 
-GRUB offers two entries. Both boot the kernel with an initramfs that mounts the
+GRUB offers three entries. All boot the kernel with an initramfs that mounts the
 EROFS root under a 128 MiB tmpfs OverlayFS upper layer (writes are lost at
 reboot). **Persistent Mode** mounts `HYPEROS_DATA`, and on first boot grows
 partition 3 and the Btrfs filesystem into trailing unallocated space.
 **Stateless RAM-Only Mode** never mounts the disk's data partition; it formats a
-separate zram device as Btrfs for `/var/lib/hyperos`. The artifact also contains
-`bzImage`, `rootfs.erofs`, `initramfs.cpio.zst`, `BOOTX64.EFI` and the packaged
-`vmm-daemon`. Writing the image to a disk destroys that disk's prior contents;
-there is no in-place updater, A/B slot or installer. Nothing verifies the root's
-integrity at boot: no dm-verity, no signed Secure Boot chain, no TPM measurement.
-The kernel is monolithic (`CONFIG_MODULES` unset). Partition UUIDs are fixed;
-attach only one copy of the image per machine.
+separate zram device as Btrfs for `/var/lib/hyperos`. **Air-Gapped Offline
+Mode** boots persistent storage with `hyperos.offline=1` so the host uplink
+stays disabled. For verified boot and A/B updates (`kernel-buildroot/VERIFIED_BOOT.md`),
+`scripts/build-verity-ab.sh` produces a 4-partition dm-verity A/B image
+(`hyperos-ab.img`) and update bundle installed via `/usr/sbin/hyperos-update`,
+while `initramfs/init` fails closed on any dm-verity verification failure.
+`hyperos_x86_64_desktop_defconfig` builds the full standalone graphical desktop
+profile (`desktop-shell` + `vm-control-ui` + `seatd` + `eudev` + `cryptsetup`),
+and `scripts/install-hyperos.sh` safely flashes and SHA-256-verifies any image
+onto a USB stick or target drive. The kernel is monolithic (`CONFIG_MODULES`
+unset) with built-in wired/USB Ethernet drivers and `dm-verity`. Partition
+UUIDs are fixed; attach only one copy of the image per machine.
 
-runit PID 1 mounts proc/sysfs/tmpfs, then supervises zram, KSM, storage and daemon.
-`/run` holds supervision and readiness state so root remains read-only. ZRAM is
-65% of MemTotal, zstd, priority 100; it consumes physical memory on demand and
-is not extra RAM. KSM is built in (`CONFIG_KSM`) but `/etc/sv/ksm/run` sets
-`/sys/kernel/mm/ksm/run=0`, and nothing marks guest memory `MADV_MERGEABLE`:
-cross-VM page sharing is a side channel and unsuitable for untrusted guests.
-Stop/reboot via `runit-init 0` / `runit-init 6`; shutdown stops daemon before
-unmounting storage. No guest images are bundled.
+runit PID 1 mounts proc/sysfs/tmpfs, then supervises `zram`, `ksm`, `storage`,
+`network` (loopback, default-drop host input firewall, and wired DHCP unless
+`hyperos.offline=1`), `vmm-daemon`, `boot-health` (verifying invariants and
+confirming pending A/B slots), and `getty-tty1` (plus `udev`, `seatd`, and
+`desktop-shell` in desktop builds). `/run` holds supervision and readiness state
+so root remains read-only. ZRAM is 65% of MemTotal, zstd, priority 100; it
+consumes physical memory on demand and is not extra RAM. KSM is built in
+(`CONFIG_KSM`) but `/etc/sv/ksm/run` sets `/sys/kernel/mm/ksm/run=0`, and
+nothing marks guest memory `MADV_MERGEABLE`: cross-VM page sharing is a side
+channel and unsuitable for untrusted guests. Stop/reboot via `runit-init 0` /
+`runit-init 6`; shutdown stops graphical services and `vmm-daemon` before
+unmounting storage. No guest images are bundled; `/usr/bin/hyperos-vm` and
+`/usr/bin/hyperos-net` provide full standalone CLI control.
 
 CI keeps ubuntu-latest and explicitly builds host C tools in GNU17 mode; the
 pinned host m4/gnulib predates newer compilers defaulting to C23. This does not

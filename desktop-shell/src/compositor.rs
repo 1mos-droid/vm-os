@@ -5,6 +5,7 @@
 //! per-window 2px colored origin borders + subtle origin badges, and `Super`-key Action Deck toggle.
 
 use crate::action_deck::ActionDeckState;
+use crate::apps::ClipboardPolicy;
 use crate::layout::{
     detect_magnetic_snap, Rect, SnapZone, TransitionEngine, TILE_GAP_PX, TOP_RAIL_HEIGHT_PX,
 };
@@ -27,9 +28,10 @@ use smithay::wayland::compositor::{
 };
 use smithay::wayland::output::{OutputHandler, OutputManagerState};
 use smithay::wayland::selection::data_device::{
-    ClientDndGrabHandler, DataDeviceHandler, DataDeviceState, ServerDndGrabHandler,
+    clear_data_device_selection, set_data_device_focus, ClientDndGrabHandler, DataDeviceHandler,
+    DataDeviceState, ServerDndGrabHandler,
 };
-use smithay::wayland::selection::SelectionHandler;
+use smithay::wayland::selection::{SelectionHandler, SelectionSource, SelectionTarget};
 use smithay::wayland::shell::xdg::{
     PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState,
     XdgToplevelSurfaceData,
@@ -49,6 +51,8 @@ pub struct HyperClientData {
     pub compositor_state: CompositorClientState,
     /// Optional VM origin associated with clients bridged from a guest over virtio-vsock.
     pub origin_override: Option<WindowOrigin>,
+    /// Clipboard boundary enforced for this Wayland client.
+    pub clipboard_policy: ClipboardPolicy,
 }
 
 impl ClientData for HyperClientData {
@@ -95,6 +99,7 @@ pub struct HyperShellState {
     pub output_size: (i32, i32),
     pub action_deck: ActionDeckState,
     pub active_space_key: String,
+    pub vm_clipboard_policies: HashMap<String, ClipboardPolicy>,
     pub transitions: TransitionEngine,
     pub windows: HashMap<u64, ManagedWindowMeta>,
     surface_to_id: HashMap<u64, Window>,
@@ -153,6 +158,7 @@ impl HyperShellState {
             output_size: (output_w, output_h),
             action_deck: ActionDeckState::default(),
             active_space_key: "host".to_string(),
+            vm_clipboard_policies: HashMap::new(),
             transitions: TransitionEngine::new(),
             windows: HashMap::new(),
             surface_to_id: HashMap::new(),
@@ -263,16 +269,49 @@ impl HyperShellState {
         self.action_deck.toggle()
     }
 
+    /// Record the declarative clipboard policy for a VM Space.
+    pub fn set_vm_clipboard_policy(&mut self, vm_id: &str, policy: ClipboardPolicy) {
+        self.vm_clipboard_policies.insert(vm_id.to_string(), policy);
+    }
+
+    /// Look up the configured clipboard policy for a VM Space (default `Disabled`).
+    pub fn vm_clipboard_policy(&self, vm_id: &str) -> ClipboardPolicy {
+        self.vm_clipboard_policies
+            .get(vm_id)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    pub fn focused_origin(&self) -> Option<&WindowOrigin> {
+        self.windows.values().find(|w| w.focused).map(|w| &w.origin)
+    }
+
+    pub fn allows_clipboard_write(&self, origin: &WindowOrigin) -> bool {
+        match origin {
+            WindowOrigin::Host => true,
+            WindowOrigin::Vm { vm_id, .. } => self.vm_clipboard_policy(vm_id).allows_guest_write(),
+        }
+    }
+
+    pub fn allows_clipboard_read(&self, origin: &WindowOrigin) -> bool {
+        match origin {
+            WindowOrigin::Host => true,
+            WindowOrigin::Vm { vm_id, .. } => self.vm_clipboard_policy(vm_id).allows_guest_read(),
+        }
+    }
+
     /// Focus a window and switch the active Workspace-First Context Rail space to its owner.
     pub fn focus_window(&mut self, window_id: u64) -> Option<&ManagedWindowMeta> {
         if !self.windows.contains_key(&window_id) {
             return None;
         }
         let mut active_key = None;
+        let mut focused_origin = None;
         for (&id, meta) in &mut self.windows {
             meta.focused = id == window_id;
             if meta.focused {
                 active_key = Some(meta.origin.space_key().to_string());
+                focused_origin = Some(meta.origin.clone());
             }
         }
         if let Some(key) = active_key {
@@ -280,6 +319,11 @@ impl HyperShellState {
         }
         if let Some(win) = self.surface_to_id.get(&window_id).cloned() {
             self.space.raise_element(&win, true);
+            let client = focused_origin
+                .as_ref()
+                .filter(|o| self.allows_clipboard_read(o))
+                .and_then(|_| win.toplevel().and_then(|t| t.wl_surface().client()));
+            set_data_device_focus(&self.display_handle, &self.seat, client);
         }
         self.windows.get(&window_id)
     }
@@ -463,6 +507,21 @@ impl SeatHandler for HyperShellState {
 
 impl SelectionHandler for HyperShellState {
     type SelectionUserData = ();
+
+    fn new_selection(
+        &mut self,
+        ty: SelectionTarget,
+        _source: Option<SelectionSource>,
+        seat: Seat<Self>,
+    ) {
+        if ty == SelectionTarget::Clipboard {
+            if let Some(origin) = self.focused_origin() {
+                if !self.allows_clipboard_write(origin) {
+                    clear_data_device_selection(&self.display_handle, &seat);
+                }
+            }
+        }
+    }
 }
 
 impl DataDeviceHandler for HyperShellState {
@@ -535,10 +594,15 @@ pub fn accept_pending_clients(
     origin_override: Option<WindowOrigin>,
 ) -> usize {
     let mut accepted = 0;
+    let clipboard_policy = match &origin_override {
+        None | Some(WindowOrigin::Host) => ClipboardPolicy::Bidirectional,
+        Some(WindowOrigin::Vm { .. }) => ClipboardPolicy::Disabled,
+    };
     while let Ok(Some(stream)) = socket.accept() {
         let data = Arc::new(HyperClientData {
             compositor_state: CompositorClientState::default(),
             origin_override: origin_override.clone(),
+            clipboard_policy,
         });
         if dh.insert_client(stream, data).is_ok() {
             accepted += 1;
@@ -601,6 +665,45 @@ mod tests {
         let top_border_y = (expected.y - 2) as usize;
         assert_eq!(fb[top_border_y * 1280 + top_border_x], amber);
         assert_eq!(fb[(top_border_y + 1) * 1280 + top_border_x], amber);
+    }
+
+    #[test]
+    fn enforces_clipboard_policy_by_vm_origin() {
+        let (_display, mut state) = HyperShellState::new(1280, 720).unwrap();
+        let vault = WindowOrigin::Vm {
+            vm_id: "10000000-0000-4000-8000-000000000003".into(),
+            vm_name: "Offline Vault".into(),
+            network_mode: "isolated".into(),
+            disposable: false,
+        };
+        let browser = WindowOrigin::Vm {
+            vm_id: "10000000-0000-4000-8000-000000000002".into(),
+            vm_name: "Disposable Browser".into(),
+            network_mode: "nat".into(),
+            disposable: true,
+        };
+
+        // Unconfigured guests default to Disabled (neither read nor write)
+        assert!(!state.allows_clipboard_read(&vault));
+        assert!(!state.allows_clipboard_write(&vault));
+        assert!(state.allows_clipboard_read(&WindowOrigin::Host));
+        assert!(state.allows_clipboard_write(&WindowOrigin::Host));
+
+        // Paste-only permits reading host selection but never overwriting it
+        state.set_vm_clipboard_policy(
+            "10000000-0000-4000-8000-000000000002",
+            ClipboardPolicy::PasteOnly,
+        );
+        assert!(state.allows_clipboard_read(&browser));
+        assert!(!state.allows_clipboard_write(&browser));
+
+        // Bidirectional enables both directions explicitly
+        state.set_vm_clipboard_policy(
+            "10000000-0000-4000-8000-000000000003",
+            ClipboardPolicy::Bidirectional,
+        );
+        assert!(state.allows_clipboard_read(&vault));
+        assert!(state.allows_clipboard_write(&vault));
     }
 
     #[test]

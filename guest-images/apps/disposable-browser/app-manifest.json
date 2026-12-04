@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "app_id": "disposable-browser",
+  "display_name": "Disposable Web Browser",
+  "version": "1.0.0",
+  "base_image_id": "alpine-3-21-virtio",
+  "base_image_rootfs_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "resources": {
+    "vcpu_count": 2,
+    "ram_mib": 1024,
+    "idle_balloon_mib": 384
+  },
+  "network_mode": "nat",
+  "disposable": true,
+  "display_mode": "seamless",
+  "shared_folders": [
+    "downloads"
+  ],
+  "clipboard_policy": "paste-only"
+}
