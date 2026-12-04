@@ -1028,9 +1028,20 @@ async fn unprivileged_crosvm_allocates_distinct_uids_and_reclaims_on_stop() {
     assert_eq!(allocs[0].tap_owner, Some((61_000, 61_000)));
     assert_eq!(allocs[1].tap_owner, Some((61_001, 61_001)));
 
-    // Stopping vm1 reclaims UID 61000 so the next start reuses it.
+    // Stopping vm1 reclaims UID 61000 so the next start reuses it, and vsock-cids.json tracks active CIDs.
+    let cids_path = harness.runtime_dir.join("vsock-cids.json");
+    let cids_before: Value =
+        serde_json::from_str(&fs::read_to_string(&cids_path).unwrap()).unwrap();
+    assert_eq!(cids_before["cids"].as_object().unwrap().len(), 2);
+
     let _ = rpc_call(&mut c, &call("st1", "stop_vm", json!({"vm_id": vm1}))).await;
+    let cids_mid: Value = serde_json::from_str(&fs::read_to_string(&cids_path).unwrap()).unwrap();
+    assert_eq!(cids_mid["cids"].as_object().unwrap().len(), 1);
+
     let _ = rpc_call(&mut c, &call("s3", "start_vm", json!({"vm_id": vm1}))).await;
+    let cids_after: Value = serde_json::from_str(&fs::read_to_string(&cids_path).unwrap()).unwrap();
+    assert_eq!(cids_after["cids"].as_object().unwrap().len(), 2);
+
     let last_uid = harness
         .hypervisor
         .events()

@@ -6,7 +6,8 @@
     { "name": "nat_spaces_lan_blocked", "type": "integer", "description": "Of those, Spaces whose nftables table still drops guest traffic to non-global IPv4, all guest IPv6, and unsolicited traffic to the host" },
     { "name": "reserved_ram_mib", "type": "integer", "description": "Sum of maximum RAM of running and paused Spaces (MiB)" },
     { "name": "ram_budget_mib", "type": "integer", "description": "Admission budget: MemTotal - 768 MiB" },
-    { "name": "largest_capture_bytes", "type": "integer", "description": "Size of the largest packet capture written by this daemon (bytes)" }
+    { "name": "largest_capture_bytes", "type": "integer", "description": "Size of the largest packet capture written by this daemon (bytes)" },
+    { "name": "crosvm_root_processes", "type": "integer", "description": "Managed crosvm processes whose real, effective, or saved UID is 0" }
   ],
   "requirements": [
     {
@@ -26,6 +27,12 @@
       "contract": "Packet capture methods",
       "fretish": "host shall always satisfy largest_capture_bytes <= 268435456",
       "rationale": "A capture stops at 256 MiB so a guest cannot fill the data partition."
+    },
+    {
+      "id": "HYP004",
+      "contract": "Unprivileged crosvm",
+      "fretish": "host shall always satisfy crosvm_root_processes = 0",
+      "rationale": "Every VM's crosvm process drops to a dedicated unprivileged UID (61000-61254) before exec; none may ever run as root."
     }
   ]
 }

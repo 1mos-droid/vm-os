@@ -246,6 +246,9 @@ types, no implicit defaults, error format, atomic commit) apply unchanged.
 * The per-VM disk, TAP and control socket are owned by that UID for the life of
   the process and returned to `root` on stop. crosvm's jail and seccomp remain
   enabled. A daemon restart reaps orphans before reallocating UIDs.
+* `vmm-daemon` publishes active `vsock_cid` → `vm_id` bindings atomically to
+  `/run/hyperos/vsock-cids.json` (`root:hyperos 0640`, no host paths) so
+  `desktop-shell` attributes `virtio-vsock` Wayland clients cleanly by peer CID.
 
 ### NAT semantics (A1)
 
@@ -356,12 +359,14 @@ stale (`.github/workflows/assurance.yml`).
 | HYP001 | `host shall always satisfy nat_spaces_lan_blocked = nat_spaces_running` | Every running or paused `nat` Space's nftables table still equals the kernel's own listing recorded right after it was installed |
 | HYP002 | `host shall always satisfy reserved_ram_mib <= ram_budget_mib` | Maximum RAM of running and paused Spaces vs `MemTotal − 768 MiB` |
 | HYP003 | `host shall always satisfy largest_capture_bytes <= 268435456` | Largest capture this daemon has written |
+| HYP004 | `host shall always satisfy crosvm_root_processes = 0` | Every running or paused Space's `crosvm` process has non-zero real, effective, saved, and filesystem UIDs (`61000`–`61254`) |
 
 FRET formalises each as `H(P)`: P has held at every sample so far. The daemon
 samples after every request and every 2 seconds. A violation is therefore
 permanent for the life of the daemon process, and the daemon **fails closed**:
 
 * HYP001: every `nat` Space whose table changed is stopped (hard power-off).
+* HYP004: every Space whose `crosvm` process reports UID 0 is stopped (hard power-off).
 * Any violation: `create_vm`, `start_vm` (including resume) and `start_capture`
   return `-32006` naming the requirement, until vmm-daemon is restarted. Stop,
   list, snapshot and delete operations keep working.
@@ -386,10 +391,6 @@ Telemetry export object (all keys required):
   `/var/lib/hyperos/captures/<vm_id>/<export_id>.jsonl`, owned by
   `root:hyperos` mode `0640`. Clients receive only `export_id`, never a host
   path, and no network listener is opened on the host.
-
-Planned: add HYP004 ("no crosvm process runs as UID 0") to the FRET/Ogma monitor
-source once regenerated through the pinned CI toolchain (A2 already enforces
-`uid != 0` in the daemon spawn path).
 
 ## Build, boot and acceptance
 

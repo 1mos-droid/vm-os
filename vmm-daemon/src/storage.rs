@@ -129,6 +129,10 @@ impl StorageManager {
         &self.root
     }
 
+    pub fn access_gid(&self) -> Option<u32> {
+        self.access_gid
+    }
+
     pub fn base_images_dir(&self) -> PathBuf {
         self.root.join("base-images")
     }

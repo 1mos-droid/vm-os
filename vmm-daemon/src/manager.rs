@@ -118,6 +118,7 @@ impl VmManager {
 
         let reconciled = Self::reconcile_on_startup(&storage, &runtime_root, dry_run)?;
         storage.reconcile_captures()?;
+        Self::write_vsock_cid_map_sync(&runtime_root, &reconciled, storage.access_gid(), dry_run)?;
 
         let mgr = Arc::new(Self {
             storage,
@@ -149,6 +150,52 @@ impl VmManager {
 
     pub fn control_socket_path(&self, vm_id: &str) -> PathBuf {
         self.runtime_vm_dir(vm_id).join("crosvm.sock")
+    }
+
+    pub fn vsock_cids_path(&self) -> PathBuf {
+        self.runtime_root.join("vsock-cids.json")
+    }
+
+    /// Publish active `vsock_cid -> vm_id` bindings to `/run/hyperos/vsock-cids.json`
+    /// (`root:hyperos 0640`) so `desktop-shell` can attribute bridged Wayland clients by CID.
+    fn write_vsock_cid_map_sync(
+        runtime_root: &Path,
+        vms: &BTreeMap<String, ManagedVm>,
+        access_gid: Option<u32>,
+        dry_run: bool,
+    ) -> Result<(), String> {
+        let mut cids = BTreeMap::new();
+        for entry in vms.values() {
+            if matches!(entry.vm.state, VmState::Running | VmState::Paused) {
+                cids.insert(entry.policy.vsock_cid.to_string(), entry.vm.vm_id.clone());
+            }
+        }
+        let body = format!("{}\n", serde_json::json!({ "cids": cids }));
+        let tmp = runtime_root.join(".vsock-cids.json.tmp");
+        let dst = runtime_root.join("vsock-cids.json");
+        fs::write(&tmp, body.as_bytes())
+            .map_err(|e| format!("failed to write vsock-cids temp file: {e}"))?;
+        if !dry_run && unsafe { libc::geteuid() } == 0 {
+            if let Some(gid) = access_gid {
+                let _ = std::os::unix::fs::chown(&tmp, Some(0), Some(gid));
+            }
+        }
+        let mode = if access_gid.is_some() { 0o640 } else { 0o600 };
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(mode));
+        fs::rename(&tmp, &dst).map_err(|e| format!("failed to publish vsock-cids.json: {e}"))?;
+        Ok(())
+    }
+
+    async fn sync_vsock_cid_map(&self) {
+        let map = self.vms.read().await;
+        if let Err(err) = Self::write_vsock_cid_map_sync(
+            &self.runtime_root,
+            &map,
+            self.storage.access_gid(),
+            self.dry_run,
+        ) {
+            eprintln!("vmm-daemon: failed to sync vsock-cids.json: {err}");
+        }
     }
 
     /// Verify `/proc/<pid>/comm` (or cmdline) belongs to `crosvm` before signaling an orphaned PID
@@ -403,18 +450,22 @@ impl VmManager {
                 let control_sock = self.control_socket_path(vm_id);
                 self.hypervisor.resume_vm(vm_id, &control_sock).await?;
 
-                let mut map = self.vms.write().await;
-                let entry = map
-                    .get_mut(vm_id)
-                    .ok_or_else(|| RpcError::new(error_code::NOT_FOUND, "VM not found"))?;
-                let mut next_vm = entry.vm.clone();
-                next_vm.state = VmState::Running;
-                if let Err(err) = self.storage.save_vm_metadata(&next_vm) {
-                    let _ = self.hypervisor.suspend_vm(vm_id, &control_sock).await;
-                    return Err(err);
-                }
-                entry.vm = next_vm;
-                Ok(entry.vm.clone())
+                let resumed = {
+                    let mut map = self.vms.write().await;
+                    let entry = map
+                        .get_mut(vm_id)
+                        .ok_or_else(|| RpcError::new(error_code::NOT_FOUND, "VM not found"))?;
+                    let mut next_vm = entry.vm.clone();
+                    next_vm.state = VmState::Running;
+                    if let Err(err) = self.storage.save_vm_metadata(&next_vm) {
+                        let _ = self.hypervisor.suspend_vm(vm_id, &control_sock).await;
+                        return Err(err);
+                    }
+                    entry.vm = next_vm;
+                    entry.vm.clone()
+                };
+                self.sync_vsock_cid_map().await;
+                Ok(resumed)
             }
             VmState::Stopped | VmState::Failed => {
                 let _storage_guard = self.storage_lock.lock().await;
@@ -549,6 +600,8 @@ impl VmManager {
                     }
                 };
 
+                self.sync_vsock_cid_map().await;
+
                 // Spawn async child-exit supervisor to detect unexpected crosvm crashes.
                 let mgr_weak = Arc::downgrade(self);
                 let watched_id = vm_id.to_string();
@@ -570,32 +623,35 @@ impl VmManager {
         let _guard = lock.lock().await;
         self.end_capture(vm_id).await;
 
-        let mut map = self.vms.write().await;
-        let Some(entry) = map.get_mut(vm_id) else {
-            return;
-        };
-        if entry.vm.state == VmState::Stopped {
-            return;
-        }
+        {
+            let mut map = self.vms.write().await;
+            let Some(entry) = map.get_mut(vm_id) else {
+                return;
+            };
+            if entry.vm.state == VmState::Stopped {
+                return;
+            }
 
-        if let Some(alloc) = entry.network.take() {
-            self.network.teardown(&alloc);
+            if let Some(alloc) = entry.network.take() {
+                self.network.teardown(&alloc);
+            }
+            if let Some(rt_dir) = entry.runtime_dir.take() {
+                let _ = fs::remove_dir_all(&rt_dir);
+            }
+            if let Some(uid) = entry.vm_uid.take() {
+                self.release_vm_uid(uid);
+            }
+            if entry.vm.disposable {
+                let _ = self.storage.delete_vm_overlay(vm_id);
+            } else {
+                self.storage.restore_vm_disk_owner_root(vm_id);
+            }
+            entry.vm.state = VmState::Failed;
+            entry.policy.last_pid = None;
+            let _ = self.storage.save_vm_metadata(&entry.vm);
+            let _ = self.storage.save_vm_policy(vm_id, &entry.policy);
         }
-        if let Some(rt_dir) = entry.runtime_dir.take() {
-            let _ = fs::remove_dir_all(&rt_dir);
-        }
-        if let Some(uid) = entry.vm_uid.take() {
-            self.release_vm_uid(uid);
-        }
-        if entry.vm.disposable {
-            let _ = self.storage.delete_vm_overlay(vm_id);
-        } else {
-            self.storage.restore_vm_disk_owner_root(vm_id);
-        }
-        entry.vm.state = VmState::Failed;
-        entry.policy.last_pid = None;
-        let _ = self.storage.save_vm_metadata(&entry.vm);
-        let _ = self.storage.save_vm_policy(vm_id, &entry.policy);
+        self.sync_vsock_cid_map().await;
     }
 
     pub async fn pause_vm(&self, vm_id: &str) -> Result<Vm, RpcError> {
@@ -619,18 +675,22 @@ impl VmManager {
                 let control_sock = self.control_socket_path(vm_id);
                 self.hypervisor.suspend_vm(vm_id, &control_sock).await?;
 
-                let mut map = self.vms.write().await;
-                let entry = map
-                    .get_mut(vm_id)
-                    .ok_or_else(|| RpcError::new(error_code::NOT_FOUND, "VM not found"))?;
-                let mut next_vm = entry.vm.clone();
-                next_vm.state = VmState::Paused;
-                if let Err(err) = self.storage.save_vm_metadata(&next_vm) {
-                    let _ = self.hypervisor.resume_vm(vm_id, &control_sock).await;
-                    return Err(err);
-                }
-                entry.vm = next_vm;
-                Ok(entry.vm.clone())
+                let paused = {
+                    let mut map = self.vms.write().await;
+                    let entry = map
+                        .get_mut(vm_id)
+                        .ok_or_else(|| RpcError::new(error_code::NOT_FOUND, "VM not found"))?;
+                    let mut next_vm = entry.vm.clone();
+                    next_vm.state = VmState::Paused;
+                    if let Err(err) = self.storage.save_vm_metadata(&next_vm) {
+                        let _ = self.hypervisor.resume_vm(vm_id, &control_sock).await;
+                        return Err(err);
+                    }
+                    entry.vm = next_vm;
+                    entry.vm.clone()
+                };
+                self.sync_vsock_cid_map().await;
+                Ok(paused)
             }
             VmState::Stopped | VmState::Failed => Err(RpcError::new(
                 error_code::INVALID_STATE,
@@ -660,38 +720,42 @@ impl VmManager {
         }
         self.end_capture(vm_id).await;
 
-        let mut map = self.vms.write().await;
-        let entry = map
-            .get_mut(vm_id)
-            .ok_or_else(|| RpcError::new(error_code::NOT_FOUND, "VM not found"))?;
+        let stopped = {
+            let mut map = self.vms.write().await;
+            let entry = map
+                .get_mut(vm_id)
+                .ok_or_else(|| RpcError::new(error_code::NOT_FOUND, "VM not found"))?;
 
-        if let Some(alloc) = entry.network.take() {
-            self.network.teardown(&alloc);
-        }
-        if let Some(rt_dir) = entry.runtime_dir.take() {
-            let _ = fs::remove_dir_all(&rt_dir);
-        } else {
-            let rt_dir = self.runtime_vm_dir(vm_id);
-            if rt_dir.exists() {
-                let _ = fs::remove_dir_all(&rt_dir);
+            if let Some(alloc) = entry.network.take() {
+                self.network.teardown(&alloc);
             }
-        }
-        if let Some(uid) = entry.vm_uid.take() {
-            self.release_vm_uid(uid);
-        }
+            if let Some(rt_dir) = entry.runtime_dir.take() {
+                let _ = fs::remove_dir_all(&rt_dir);
+            } else {
+                let rt_dir = self.runtime_vm_dir(vm_id);
+                if rt_dir.exists() {
+                    let _ = fs::remove_dir_all(&rt_dir);
+                }
+            }
+            if let Some(uid) = entry.vm_uid.take() {
+                self.release_vm_uid(uid);
+            }
 
-        // A disposable VM's writable disk is discarded on every stop; persistent disks return to root.
-        if entry.vm.disposable {
-            self.storage.delete_vm_overlay(vm_id)?;
-        } else {
-            self.storage.restore_vm_disk_owner_root(vm_id);
-        }
+            // A disposable VM's writable disk is discarded on every stop; persistent disks return to root.
+            if entry.vm.disposable {
+                self.storage.delete_vm_overlay(vm_id)?;
+            } else {
+                self.storage.restore_vm_disk_owner_root(vm_id);
+            }
 
-        entry.vm.state = VmState::Stopped;
-        entry.policy.last_pid = None;
-        self.storage.save_vm_metadata(&entry.vm)?;
-        self.storage.save_vm_policy(vm_id, &entry.policy)?;
-        Ok(entry.vm.clone())
+            entry.vm.state = VmState::Stopped;
+            entry.policy.last_pid = None;
+            self.storage.save_vm_metadata(&entry.vm)?;
+            self.storage.save_vm_policy(vm_id, &entry.policy)?;
+            entry.vm.clone()
+        };
+        self.sync_vsock_cid_map().await;
+        Ok(stopped)
     }
 
     pub async fn snapshot_vm(&self, vm_id: &str) -> Result<Snapshot, RpcError> {
@@ -1020,8 +1084,9 @@ impl VmManager {
     }
 
     /// Observe the host, feed the runtime monitor, and respond to violations:
-    /// NAT Spaces whose firewall table changed (HYP001) are stopped, and every
-    /// violation blocks new Spaces and captures until the daemon restarts.
+    /// NAT Spaces whose firewall table changed (HYP001) and Spaces running as
+    /// UID 0 (HYP004) are stopped, and every violation blocks new Spaces and
+    /// captures until the daemon restarts.
     pub async fn check_invariants(&self) {
         let mut observation = HyperosSample {
             ram_budget_mib: self.host.admission_budget_mib() as i64,
@@ -1029,12 +1094,22 @@ impl VmManager {
             ..Default::default()
         };
         let mut unprotected = Vec::new();
+        let mut root_vms = Vec::new();
         {
             let map = self.vms.read().await;
             for entry in map.values() {
-                if !matches!(entry.vm.state, VmState::Running | VmState::Paused)
-                    || entry.vm.network_mode != NetworkMode::Nat
-                {
+                if !matches!(entry.vm.state, VmState::Running | VmState::Paused) {
+                    continue;
+                }
+                if self.hypervisor.process_has_root_uid(
+                    &entry.vm.vm_id,
+                    entry.policy.last_pid,
+                    entry.vm_uid,
+                ) {
+                    observation.crosvm_root_processes += 1;
+                    root_vms.push(entry.vm.vm_id.clone());
+                }
+                if entry.vm.network_mode != NetworkMode::Nat {
                     continue;
                 }
                 observation.nat_spaces_running += 1;
@@ -1078,6 +1153,13 @@ impl VmManager {
             for vm_id in unprotected {
                 if let Err(err) = self.stop_vm(&vm_id).await {
                     eprintln!("vmm-daemon: failed to stop unprotected Space {vm_id}: {err}");
+                }
+            }
+        }
+        if violated.iter().any(|r| r.id == "HYP004") {
+            for vm_id in root_vms {
+                if let Err(err) = self.stop_vm(&vm_id).await {
+                    eprintln!("vmm-daemon: failed to stop root-UID Space {vm_id}: {err}");
                 }
             }
         }

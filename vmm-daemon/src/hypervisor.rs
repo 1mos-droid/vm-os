@@ -2,7 +2,7 @@
 
 use crate::auth::{CROSVM_UID_BASE, CROSVM_UID_MAX};
 use crate::rpc::{error_code, RpcError};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::OpenOptions;
 use std::future::Future;
 use std::os::unix::io::AsRawFd;
@@ -183,6 +183,26 @@ pub trait HypervisorController: Send + Sync {
         snapshot_path: &Path,
     ) -> BoxFuture<'_, Result<(), RpcError>>;
     fn stop_vm(&self, vm_id: &str, control_socket: &Path) -> BoxFuture<'_, Result<(), RpcError>>;
+
+    /// Return `true` if a running/paused `crosvm` process has UID 0 (real, effective,
+    /// saved, or filesystem UID), triggering assurance invariant `HYP004`.
+    fn process_has_root_uid(
+        &self,
+        _vm_id: &str,
+        _pid: Option<u32>,
+        assigned_uid: Option<u32>,
+    ) -> bool {
+        assigned_uid == Some(0)
+    }
+}
+
+/// Inspect `/proc/<pid>/status` `Uid:` line (`real effective saved fs`) and return `true`
+/// if any UID field equals `"0"`.
+pub fn parse_status_uid_has_zero(status: &str) -> bool {
+    status
+        .lines()
+        .find_map(|l| l.strip_prefix("Uid:"))
+        .is_some_and(|rest| rest.split_whitespace().any(|field| field == "0"))
 }
 
 /// Real `crosvm` hypervisor controller requiring `/dev/kvm` and `/usr/bin/crosvm`.
@@ -460,6 +480,23 @@ impl HypervisorController for CrosvmController {
             Ok(())
         })
     }
+
+    fn process_has_root_uid(
+        &self,
+        _vm_id: &str,
+        pid: Option<u32>,
+        assigned_uid: Option<u32>,
+    ) -> bool {
+        if assigned_uid == Some(0) {
+            return true;
+        }
+        if let Some(pid) = pid {
+            if let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) {
+                return parse_status_uid_has_zero(&status);
+            }
+        }
+        false
+    }
 }
 
 /// Recorded control action in `MockHypervisor` for test assertions.
@@ -500,6 +537,7 @@ pub enum MockHypervisorEvent {
 pub struct MockHypervisor {
     events: Mutex<Vec<MockHypervisorEvent>>,
     running: Mutex<HashMap<String, oneshot::Sender<ChildExitReason>>>,
+    tampered_root_uids: Mutex<HashSet<String>>,
     next_pid: Mutex<u32>,
 }
 
@@ -508,6 +546,7 @@ impl MockHypervisor {
         Self {
             events: Mutex::new(Vec::new()),
             running: Mutex::new(HashMap::new()),
+            tampered_root_uids: Mutex::new(HashSet::new()),
             next_pid: Mutex::new(40_000),
         }
     }
@@ -529,6 +568,14 @@ impl MockHypervisor {
         } else {
             false
         }
+    }
+
+    /// Simulate an out-of-band root-UID observation on a running VM for testing `HYP004`.
+    pub fn tamper_root_uid(&self, vm_id: &str) {
+        self.tampered_root_uids
+            .lock()
+            .unwrap()
+            .insert(vm_id.to_string());
     }
 }
 
@@ -649,6 +696,7 @@ impl HypervisorController for MockHypervisor {
         let vm_id = vm_id.to_string();
         let args = crosvm_stop_args(control_socket);
         Box::pin(async move {
+            self.tampered_root_uids.lock().unwrap().remove(&vm_id);
             if let Some(tx) = self.running.lock().unwrap().remove(&vm_id) {
                 let _ = tx.send(ChildExitReason::StoppedByDaemon);
             }
@@ -658,6 +706,15 @@ impl HypervisorController for MockHypervisor {
                 .push(MockHypervisorEvent::Stop { vm_id, args });
             Ok(())
         })
+    }
+
+    fn process_has_root_uid(
+        &self,
+        vm_id: &str,
+        _pid: Option<u32>,
+        assigned_uid: Option<u32>,
+    ) -> bool {
+        assigned_uid == Some(0) || self.tampered_root_uids.lock().unwrap().contains(vm_id)
     }
 }
 
@@ -790,6 +847,25 @@ mod tests {
                     "/var/lib/hyperos/instances/b6f51eed/snapshots/snap1",
                     "/run/hyperos/vms/b6f51eed/crosvm.sock",
                 ]
+        ));
+    }
+
+    #[test]
+    fn detects_zero_uid_in_proc_status_columns() {
+        assert!(!parse_status_uid_has_zero(
+            "Name:\tcrosvm\nUid:\t61000\t61000\t61000\t61000\nGid:\t61000\n"
+        ));
+        assert!(parse_status_uid_has_zero(
+            "Name:\tcrosvm\nUid:\t0\t61000\t61000\t61000\n"
+        ));
+        assert!(parse_status_uid_has_zero(
+            "Name:\tcrosvm\nUid:\t61000\t0\t61000\t61000\n"
+        ));
+        assert!(parse_status_uid_has_zero(
+            "Name:\tcrosvm\nUid:\t61000\t61000\t0\t61000\n"
+        ));
+        assert!(parse_status_uid_has_zero(
+            "Name:\tcrosvm\nUid:\t61000\t61000\t61000\t0\n"
         ));
     }
 }

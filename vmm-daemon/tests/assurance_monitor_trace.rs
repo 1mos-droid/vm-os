@@ -15,6 +15,7 @@ fn each_requirement_trips_on_its_violation_and_stays_violated() {
         reserved_ram_mib: 1024,
         ram_budget_mib: 3328,
         largest_capture_bytes: 4096,
+        crosvm_root_processes: 0,
     };
     assert!(ids(healthy).is_empty());
 
@@ -45,5 +46,14 @@ fn each_requirement_trips_on_its_violation_and_stays_violated() {
             ..healthy
         }),
         ["HYP001", "HYP002", "HYP003"]
+    );
+
+    // HYP004: a crosvm process observed running as UID 0.
+    assert_eq!(
+        ids(HyperosSample {
+            crosvm_root_processes: 1,
+            ..healthy
+        }),
+        ["HYP001", "HYP002", "HYP003", "HYP004"]
     );
 }

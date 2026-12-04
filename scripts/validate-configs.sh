@@ -1,7 +1,7 @@
 #!/bin/sh
 # Source checks need only Python 3 and a POSIX shell, never downloads or root.
 set -eu
-repo=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+repo=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 python3 - "$repo" "$@" <<'PY'
 import json
 import os
@@ -248,3 +248,6 @@ if args:
 else:
     print('PASS: source configuration and shell checks')
 PY
+if command -v z3 >/dev/null 2>&1; then
+    python3 "$repo/assurance/tools/check_realizability.py"
+fi
