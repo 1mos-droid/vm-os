@@ -8,8 +8,10 @@ This directory contains reproducible builders for minimal `virtio`-enabled guest
 | --- | --- | --- |
 | [`build-alpine-guest.sh`](build-alpine-guest.sh) | `alpine-3-21-virtio` | Minimal Alpine Linux 3.21 (`musl`, `linux-virt`, OpenRC) |
 | [`build-debian-slim-guest.sh`](build-debian-slim-guest.sh) | `debian-12-slim-virtio` | Minimal Debian 12 Bookworm (`minbase`, `linux-image-cloud-amd64`, systemd) |
+| [`build-science-lab-guest.sh`](build-science-lab-guest.sh) | `science-lab-virtio` | Debian 12 Science Lab (8 GiB: NumPy, SciPy, SymPy, Matplotlib, JupyterLab, OpenMDAO, NASA CEA, GMAT, WorldWind Web; optional `--with-nosa` for Trick, 42, OpenVSP, Kamodo) |
+| [`build-analysis-guest.sh`](build-analysis-guest.sh) | `analysis-space-virtio` | Debian 12 Analysis Space (6 GiB: NASA Open MCT & JPL Telemanom reading `/mnt/captures` read-only) |
 
-Both scripts produce an `ARCHITECTURE.md`-compliant output directory containing a sparse raw bootable disk image and a validated manifest:
+All builders produce an `ARCHITECTURE.md`-compliant output directory containing a sparse raw bootable disk image and a validated manifest:
 
 ```text
 <OUT_DIR>/<image_id>/
@@ -24,6 +26,8 @@ Preview the build plan and verify host prerequisites without root:
 ```sh
 ./guest-images/build-alpine-guest.sh --dry-run
 ./guest-images/build-debian-slim-guest.sh --dry-run
+./guest-images/build-science-lab-guest.sh --dry-run
+./guest-images/build-analysis-guest.sh --dry-run
 ```
 
 Build the base images (requires root for `losetup`, `mount`, and `chroot`):
@@ -31,6 +35,8 @@ Build the base images (requires root for `losetup`, `mount`, and `chroot`):
 ```sh
 sudo ./guest-images/build-alpine-guest.sh --out-dir ./out
 sudo ./guest-images/build-debian-slim-guest.sh --out-dir ./out
+sudo ./guest-images/build-science-lab-guest.sh --out-dir ./out          # add --with-nosa for opt-in NOSA 1.3 tools
+sudo ./guest-images/build-analysis-guest.sh --out-dir ./out
 ```
 
 Both scripts honor `SOURCE_DATE_EPOCH`, pin deterministic MBR `PARTUUID` and ext4 filesystem UUIDs, clean package caches, and sparsify empty blocks with `fallocate --dig-holes` before hashing `disk.raw`.

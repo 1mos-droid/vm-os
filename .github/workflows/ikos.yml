@@ -1,0 +1,65 @@
+name: IKOS Static Analysis (minijail)
+
+# Optional CI static analysis of pinned minijail C sources using NASA IKOS
+# (docs/REVIEW_FIXES.md R4). Reports findings as an artifact without vendoring
+# NOSA-licensed software into the repository or hyperos.img.
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 6 * * 1"
+  pull_request:
+    paths:
+      - "kernel-buildroot/package/crosvm/**"
+      - ".github/workflows/ikos.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  ikos-minijail:
+    runs-on: ubuntu-latest
+    # Non-blocking until baseline findings are triaged (docs/REVIEW_FIXES.md R4).
+    continue-on-error: true
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Extract pinned minijail commit from crosvm.mk
+        id: pin
+        run: |
+          commit=$(sed -n 's/^CROSVM_MINIJAIL_VERSION = //p' kernel-buildroot/package/crosvm/crosvm.mk)
+          test -n "$commit"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+
+      - name: Fetch pinned minijail source
+        run: |
+          curl --fail --location --retry 3 \
+            "https://github.com/google/minijail/archive/${{ steps.pin.outputs.commit }}.tar.gz" \
+            -o minijail.tar.gz
+          mkdir -p minijail-src
+          tar -xzf minijail.tar.gz -C minijail-src --strip-components=1
+
+      - name: Run NASA IKOS over minijail C sources
+        run: |
+          mkdir -p ikos-report
+          docker run --rm \
+            -v "$PWD/minijail-src:/src:ro" \
+            -v "$PWD/ikos-report:/out" \
+            ghcr.io/nasa-sw-vnv/ikos:latest \
+            /bin/sh -c '
+              set -u
+              for f in /src/libminijail.c /src/syscall_filter.c /src/util.c /src/bpf.c; do
+                [ -f "$f" ] || continue
+                base=$(basename "$f" .c)
+                echo "=== Analyzing $base.c ===" >> /out/ikos-summary.txt
+                ikos -a=boa,dbz,null,uva -I/src "$f" \
+                  -o "/out/${base}.db" >> /out/ikos-summary.txt 2>&1 || true
+              done
+            '
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ikos-minijail-report-${{ steps.pin.outputs.commit }}
+          if-no-files-found: ignore
+          path: ikos-report/

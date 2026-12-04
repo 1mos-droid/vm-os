@@ -372,8 +372,8 @@ Nothing in phase 2 or 3 that touches the API starts until A0 is approved.
 ### Progress
 
 - [x] Docs match the code (this commit)
-- [x] A0 (approved 2026-11-22) · [x] A1 · [ ] A2 · [x] A3 · [x] A4 · [x] A5
-- [x] B1 · [x] B2 · [x] B3 · [x] B4 · [x] B5 (design; implementation open) · [ ] B6
+- [x] A0 (approved 2026-11-22) · [x] A1 · [x] A2 · [x] A3 · [x] A4 · [x] A5
+- [x] B1 · [x] B2 · [x] B3 · [x] B4 · [x] B5 (design + dm-verity initramfs, A/B builder, `hyperos-update`, `boot-health`) · [x] B6
 - [x] C1 · [x] C2 · [x] C3 · [x] C4 · [x] C5
-- [x] R1 (realizability check open) · [x] R2 · [ ] R3 · [ ] R4 · [ ] R5 · [ ] R6
-- [ ] S1 · [ ] S2 · [ ] S3
+- [x] R1 (realizability check open) · [x] R2 · [x] R3 · [x] R4 · [x] R5 · [x] R6
+- [x] S1 · [x] S2 · [x] S3

@@ -123,9 +123,9 @@ flowchart LR
 
 | | |
 | --- | --- |
-| ✅ **Works in code and tests** | VM lifecycle · disposable VMs · snapshots · packet capture · LAN-blocked NAT · non-root GUI access · crosvm built from pinned source · guest import |
-| 🚧 **Built, not yet hardware-tested** | Booting the image · starting a VM end to end · graphical session (off by default) · 350 MiB idle-RAM target |
-| 🗺️ **Next** | crosvm as an unprivileged user · verified boot + A/B updates · CI boot test · theme & app catalog |
+| ✅ **Works in code and tests** | VM lifecycle · disposable VMs · snapshots · packet capture · LAN-blocked NAT · non-root GUI access · unprivileged per-VM crosvm (`61000`–`61254`) · FRET/Ogma runtime assurance + UI · read-only telemetry export · verified boot / A/B updater (`dm-verity` + `hyperos-update`) · host wired Ethernet + default-drop firewall · standalone desktop defconfig · Science Lab & Analysis Space guest builders · CI QEMU boot test + IKOS analysis |
+| 🚧 **Built, pending real-hardware test** | Bare-metal UEFI Secure Boot enrollment · end-to-end KVM guest launch on 4 GB hardware · graphical KMS session idle-RAM measurement |
+| 🗺️ **Next** | FRET Kind 2 realizability check · TPM PCR anti-rollback policy · signed release catalog |
 
 Full plan and progress: [`docs/REVIEW_FIXES.md`](docs/REVIEW_FIXES.md)
 
@@ -137,12 +137,13 @@ Full plan and progress: [`docs/REVIEW_FIXES.md`](docs/REVIEW_FIXES.md)
 **1. Check the repo** (no root, no downloads)
 ```sh
 scripts/validate-configs.sh
+python3 scripts/test-image-tools.py
 ```
 
 **2. Build the image** (Buildroot 2025.02.1 · Linux 6.12.20 · Rust with the musl target)
 
 <details>
-<summary>Show the build commands</summary>
+<summary>Show the build commands (headless or full standalone desktop)</summary>
 
 ```sh
 curl --fail --location --retry 3 \
@@ -152,21 +153,26 @@ mkdir -p buildroot && tar -xf buildroot.tar.xz -C buildroot --strip-components=1
 
 export HOSTCC="$PWD/scripts/host-gcc-gnu17"
 export BR2_CMAKE_CANDIDATES=""
-make -C buildroot O="$PWD/output" BR2_EXTERNAL="$PWD/kernel-buildroot" hyperos_x86_64_defconfig
+# Use hyperos_x86_64_defconfig (headless) or hyperos_x86_64_desktop_defconfig (full Wayland desktop + VM Studio):
+make -C buildroot O="$PWD/output" BR2_EXTERNAL="$PWD/kernel-buildroot" hyperos_x86_64_desktop_defconfig
 make -C buildroot O="$PWD/output" -j"$(nproc)"
 scripts/validate-configs.sh --image output/images/hyperos.img
+
+# Optional: build dm-verity verified A/B image + update bundle:
+scripts/build-verity-ab.sh --images-dir output/images --out-dir output/ab-release
 ```
 </details>
 
-**3. Add a guest and start it**
+**3. Flash to a USB stick or drive (with optional guest pre-import)**
 ```sh
 sudo guest-images/build-alpine-guest.sh --out-dir out
-sudo scripts/import-guest-image.py out/alpine-3-21-virtio output/images/hyperos.img
-# then, inside the booted HyperOS:
+sudo scripts/install-hyperos.sh --image output/images/hyperos.img --target /dev/sdX --import-guest out/alpine-3-21-virtio
+# inside the booted HyperOS:
+hyperos-vm status
 hyperos-vm alpine-3-21-virtio
 ```
 
-**Or do it all in QEMU with one command** (needs `/dev/kvm`):
+**Or test everything in QEMU with one command** (needs `/dev/kvm`):
 ```sh
 sudo scripts/test-v1-release.sh --image output/images/hyperos.img
 ```
