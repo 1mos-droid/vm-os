@@ -9,7 +9,7 @@
 # environment. CI (.github/workflows/assurance.yml) pins all three.
 set -eu
 
-repo=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+repo=$(CDPATH='' cd -- "$(dirname -- "$0")/../.." && pwd)
 : "${FRET_DIR:?set FRET_DIR to a FRET checkout}"
 req="$repo/assurance/requirements/host.json"
 fcs="$repo/assurance/requirements/host.fcs.json"
@@ -20,6 +20,8 @@ trap 'rm -rf -- "$work"' EXIT
 
 (cd "$FRET_DIR/fret-electron" &&
     NODE_ENV=production node -r @babel/register "$repo/assurance/tools/formalize.js" "$req" "$fcs")
+
+python3 "$repo/assurance/tools/generate_lustre.py"
 
 ogma standalone --input-file "$fcs" --input-format fcs --prop-format smv \
     --target-dir "$work/copilot" --target-file-name monitor
