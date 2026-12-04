@@ -26,6 +26,14 @@ export struct VmItem {
     capture-supported: bool,
     capture-active: bool,
     capture-status-label: string,
+    assurance-violated: bool,
+}
+
+export struct AssuranceItem {
+    id: string,
+    requirement: string,
+    state: string,
+    violated: bool,
 }
 
 export struct CheckpointItem {
@@ -143,6 +151,10 @@ export component MainWindow inherits Window {
     in property <string> cow-detail: "0 Spaces sharing 0 immutable base images";
     in property <float> cow-savings-ratio: 0.0;
 
+    // Runtime assurance monitors (FRET / Ogma / Copilot, R3)
+    in property <[AssuranceItem]> assurance-monitors: [];
+    in property <bool> assurance-has-violation: false;
+
     // Callbacks wired in Rust
     callback refresh-requested();
     callback reclaim-ram-requested();
@@ -154,6 +166,7 @@ export component MainWindow inherits Window {
     callback start-capture(string);
     callback stop-capture(string);
     callback delete-capture(string, string);
+    callback export-telemetry(string);
     callback confirm-stop-vm(string);
     callback adjust-balloon-ram(string, int);
     callback change-network-mode(string, string);
@@ -435,6 +448,11 @@ export component MainWindow inherits Window {
                                             text: "Recording";
                                             tone: "danger";
                                             icon: "record";
+                                        }
+                                        if vm.assurance-violated : Chip {
+                                            text: "Violation";
+                                            tone: "danger";
+                                            icon: "shield";
                                         }
                                         Rectangle { horizontal-stretch: 1; }
                                     }
@@ -964,6 +982,22 @@ export component MainWindow inherits Window {
                                     fill: Theme.success;
                                 }
                                 Caption { text: root.cow-detail; wrap: word-wrap; }
+                            }
+                        }
+                    }
+
+                    Rectangle { height: 12px; }
+                    SectionTitle { text: "ASSURANCE"; }
+                    ListGroup {
+                        for mon in root.assurance-monitors : ListRow {
+                            title: mon.id;
+                            subtitle: mon.requirement;
+                            icon: "shield";
+                            icon-tint: mon.violated ? Theme.danger : Theme.success;
+                            Chip {
+                                text: mon.violated ? "Violated" : "OK";
+                                tone: mon.violated ? "danger" : "success";
+                                dot: true;
                             }
                         }
                     }

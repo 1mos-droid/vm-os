@@ -42,6 +42,22 @@ pub fn default_mock_templates() -> Vec<GuestTemplate> {
             recommended_max_ram_mib: 1024,
             recommended_vcpus: 1,
         },
+        GuestTemplate {
+            image_id: "science-lab-virtio".to_string(),
+            label: "Science Lab (Jupyter, GMAT, OpenMDAO, CEA)".to_string(),
+            description: "Debian scientific simulation & graphing Space (Full Environment, NAT internet-only)".to_string(),
+            recommended_min_ram_mib: 1024,
+            recommended_max_ram_mib: 2048,
+            recommended_vcpus: 2,
+        },
+        GuestTemplate {
+            image_id: "analysis-space-virtio".to_string(),
+            label: "Analysis Space (Open MCT & Telemanom)".to_string(),
+            description: "Read-only telemetry & packet capture analysis Space mounted at /mnt/captures".to_string(),
+            recommended_min_ram_mib: 512,
+            recommended_max_ram_mib: 1536,
+            recommended_vcpus: 2,
+        },
     ]
 }
 

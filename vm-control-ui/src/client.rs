@@ -1,10 +1,11 @@
 //! VMM backend abstraction and Unix domain socket JSON-RPC 2.0 client.
 
 use crate::rpc::{
-    decode_response_frame, encode_frame, method, Capture, CaptureIdParams, CreateVmParams,
-    EmptyParams, EmptyResult, ListCapturesResult, ListSnapshotsResult, ListVmsResult, NetworkMode,
-    RpcError, RpcRequest, RpcResponse, SetBalloonRamParams, SetNetworkModeParams, Snapshot,
-    SnapshotIdParams, Vm, VmIdParams, DEFAULT_SOCKET_PATH, MAX_FRAME_BYTES,
+    decode_response_frame, encode_frame, method, AssuranceMonitor, AssuranceStatusResult, Capture,
+    CaptureIdParams, CreateVmParams, EmptyParams, EmptyResult, ListCapturesResult,
+    ListSnapshotsResult, ListVmsResult, NetworkMode, RpcError, RpcRequest, RpcResponse,
+    SetBalloonRamParams, SetNetworkModeParams, Snapshot, SnapshotIdParams, TelemetryExport, Vm,
+    VmIdParams, DEFAULT_SOCKET_PATH, MAX_FRAME_BYTES,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -119,6 +120,8 @@ pub trait VmmBackend {
     fn stop_capture(&mut self, vm_id: &str) -> Result<Capture, ClientError>;
     fn list_captures(&mut self, vm_id: &str) -> Result<Vec<Capture>, ClientError>;
     fn delete_capture(&mut self, vm_id: &str, capture_id: &str) -> Result<(), ClientError>;
+    fn assurance_status(&mut self) -> Result<Vec<AssuranceMonitor>, ClientError>;
+    fn export_telemetry(&mut self, vm_id: &str) -> Result<TelemetryExport, ClientError>;
 
     /// Notify an in-memory mock backend that a Template Store image has been provisioned.
     fn register_template_image(&mut self, _image_id: &str) {}
@@ -529,6 +532,23 @@ impl VmmBackend for UnixSocketClient {
             false,
         )?;
         Ok(())
+    }
+
+    fn assurance_status(&mut self) -> Result<Vec<AssuranceMonitor>, ClientError> {
+        let res: AssuranceStatusResult =
+            self.call("assure", method::ASSURANCE_STATUS, EmptyParams {}, true)?;
+        Ok(res.monitors)
+    }
+
+    fn export_telemetry(&mut self, vm_id: &str) -> Result<TelemetryExport, ClientError> {
+        self.call(
+            "telem",
+            method::EXPORT_TELEMETRY,
+            VmIdParams {
+                vm_id: vm_id.to_string(),
+            },
+            false,
+        )
     }
 }
 

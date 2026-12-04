@@ -50,9 +50,10 @@ pub mod error_code {
     pub const INSUFFICIENT_RESOURCES: i64 = -32003;
     pub const UNAVAILABLE_CAPABILITY: i64 = -32004;
     pub const IO_FAILURE: i64 = -32005;
+    pub const INVARIANT_VIOLATED: i64 = -32006;
 }
 
-/// RPC method names defined in `ARCHITECTURE.md` (v1 + Contract v2).
+/// RPC method names defined in `ARCHITECTURE.md` (v1 + Contract v2 + R2/R5).
 pub mod method {
     pub const CREATE_VM: &str = "create_vm";
     pub const START_VM: &str = "start_vm";
@@ -69,6 +70,8 @@ pub mod method {
     pub const STOP_CAPTURE: &str = "stop_capture";
     pub const LIST_CAPTURES: &str = "list_captures";
     pub const DELETE_CAPTURE: &str = "delete_capture";
+    pub const ASSURANCE_STATUS: &str = "assurance_status";
+    pub const EXPORT_TELEMETRY: &str = "export_telemetry";
 }
 
 /// Validate a JSON-RPC request ID: 1-64 ASCII letters, digits, `_`, or `-`.
@@ -304,6 +307,40 @@ pub struct ListSnapshotsResult {
 #[serde(deny_unknown_fields)]
 pub struct ListCapturesResult {
     pub captures: Vec<Capture>,
+}
+
+/// One FRET/Ogma runtime assurance monitor reported by `assurance_status` (`ARCHITECTURE.md` R2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssuranceMonitor {
+    pub id: String,
+    pub requirement: String,
+    /// Exactly `"ok"` or `"violated"`.
+    pub state: String,
+}
+
+impl AssuranceMonitor {
+    pub fn is_violated(&self) -> bool {
+        self.state == "violated"
+    }
+}
+
+/// `assurance_status` result schema (`ARCHITECTURE.md` R2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssuranceStatusResult {
+    pub monitors: Vec<AssuranceMonitor>,
+}
+
+/// `export_telemetry` result schema (`ARCHITECTURE.md` R5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TelemetryExport {
+    pub export_id: String,
+    pub vm_id: String,
+    pub created_at: String,
+    pub bytes: u64,
+    pub records: u64,
 }
 
 /// Empty `{}` result schema for `delete_snapshot` and `delete_capture`.

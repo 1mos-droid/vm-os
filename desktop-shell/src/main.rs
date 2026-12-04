@@ -10,8 +10,8 @@ use desktop_shell::sys_status::SystemStatus;
 use desktop_shell::theme::{load_theme_or_fallback, parse_hex_rgb, resolve_theme_path, ThemeFile};
 use desktop_shell::vmm_bridge::{
     format_capture_bytes, launch_environment_preset, network_badge_label, reclaim_idle_ram,
-    CaptureSummary, EnvironmentPreset, MockShellVmmBridge, ShellVmmBridge, SnapshotSummary,
-    UnixVmmBridge, VmSummary, DEFAULT_VMM_SOCKET,
+    AssuranceMonitorSummary, CaptureSummary, EnvironmentPreset, MockShellVmmBridge, ShellVmmBridge,
+    SnapshotSummary, UnixVmmBridge, VmSummary, DEFAULT_VMM_SOCKET,
 };
 use slint::{Color, ModelRc, SharedString, VecModel};
 #[cfg(feature = "winit")]
@@ -102,9 +102,11 @@ struct ShellRuntime {
     compositor: HyperShellState,
     bridge: Box<dyn ShellVmmBridge>,
     mock_mode: bool,
+    wayland_socket_name: Option<String>,
     vms: Vec<VmSummary>,
     snapshots: Vec<SnapshotSummary>,
     captures: Vec<CaptureSummary>,
+    monitors: Vec<AssuranceMonitorSummary>,
     vmm_connected: bool,
     vmm_error: Option<String>,
     sys: SystemStatus,
@@ -165,12 +167,27 @@ fn hex_to_slint(hex: &str) -> Color {
     Color::from_rgb_u8(148, 163, 184)
 }
 
+fn vm_affected_by_violation(vm: &VmSummary, monitors: &[AssuranceMonitorSummary]) -> bool {
+    monitors.iter().any(|m| {
+        if !m.is_violated() {
+            return false;
+        }
+        match m.id.as_str() {
+            "HYP001" => vm.network_mode == "nat",
+            _ => true,
+        }
+    })
+}
+
 fn sync_shell_ui(ui: &HyperShellWindow, rt: &mut ShellRuntime) {
     match rt.bridge.list_vms() {
         Ok(vms) => {
             rt.vms = vms;
             rt.vmm_connected = true;
             rt.vmm_error = None;
+            if let Ok(monitors) = rt.bridge.assurance_status() {
+                rt.monitors = monitors;
+            }
             let mut snaps = Vec::new();
             let mut caps = Vec::new();
             for vm in &rt.vms {
@@ -191,6 +208,24 @@ fn sync_shell_ui(ui: &HyperShellWindow, rt: &mut ShellRuntime) {
     }
     ui.set_vmm_connected(rt.vmm_connected);
     ui.set_vmm_error(SharedString::from(rt.vmm_error.as_deref().unwrap_or("")));
+
+    let violated_ids: Vec<&str> = rt
+        .monitors
+        .iter()
+        .filter(|m| m.is_violated())
+        .map(|m| m.id.as_str())
+        .collect();
+    ui.set_assurance_has_violation(!violated_ids.is_empty());
+    if !violated_ids.is_empty() {
+        ui.set_rail_toast_error(true);
+        ui.set_rail_toast(SharedString::from(format!(
+            "Assurance violation ({}): host failed closed. Restart vmm-daemon after inspection.",
+            violated_ids.join(", ")
+        )));
+    } else {
+        ui.set_rail_toast_error(false);
+    }
+
     rt.sys = SystemStatus::read(rt.mock_mode, Some(&rt.sys));
 
     // Sync Top Context Rail VM Space pills
@@ -208,6 +243,7 @@ fn sync_shell_ui(ui: &HyperShellWindow, rt: &mut ShellRuntime) {
                 .captures
                 .iter()
                 .any(|c| c.vm_id == vm.vm_id && c.state == "running");
+            let assurance_violated = vm_affected_by_violation(vm, &rt.monitors);
             SpacePill {
                 vm_id: SharedString::from(vm.vm_id.as_str()),
                 name: SharedString::from(vm.name.as_str()),
@@ -215,6 +251,7 @@ fn sync_shell_ui(ui: &HyperShellWindow, rt: &mut ShellRuntime) {
                 network_badge: SharedString::from(network_badge_label(&vm.network_mode)),
                 disposable: vm.disposable,
                 capturing,
+                assurance_violated,
                 accent: rgb_to_slint(origin.accent_color()),
                 active: rt.compositor.active_space_key == vm.vm_id,
                 running: vm.state == "running",
@@ -495,6 +532,7 @@ fn wire_shell(ui: &HyperShellWindow, rt: Rc<RefCell<ShellRuntime>>) {
                 let preset = match preset_id.as_str() {
                     "disposable-browser" => EnvironmentPreset::DisposableBrowser,
                     "work-pod" => EnvironmentPreset::WorkPod,
+                    "science-lab" => EnvironmentPreset::ScienceLab,
                     _ => EnvironmentPreset::OfflineVault,
                 };
                 let force_disp = if ui.get_deck_launch_disposable() {
@@ -704,6 +742,7 @@ fn wire_shell(ui: &HyperShellWindow, rt: Rc<RefCell<ShellRuntime>>) {
     // Activate an Action Deck search entry
     {
         let ui_weak = ui.as_weak();
+        let rt = Rc::clone(&rt);
         ui.on_activate_deck_entry(move |entry_id| {
             if let Some(ui) = ui_weak.upgrade() {
                 let id = entry_id.as_str();
@@ -714,6 +753,26 @@ fn wire_shell(ui: &HyperShellWindow, rt: Rc<RefCell<ShellRuntime>>) {
                     ui.invoke_toggle_action_deck();
                 } else if id == "app:reclaim" {
                     ui.invoke_reclaim_ram_clicked();
+                    ui.invoke_toggle_action_deck();
+                } else if id == "app:vm-studio" {
+                    let (mock_mode, wl_sock) = {
+                        let st = rt.borrow();
+                        (st.mock_mode, st.wayland_socket_name.clone())
+                    };
+                    if !mock_mode && std::path::Path::new("/usr/bin/vm-control-ui").is_file() {
+                        let mut cmd = std::process::Command::new("/usr/bin/vm-control-ui");
+                        if let Some(ref sock) = wl_sock {
+                            cmd.env("WAYLAND_DISPLAY", sock);
+                        }
+                        match cmd.spawn() {
+                            Ok(_) => ui.set_rail_toast(SharedString::from("Launched VM Studio")),
+                            Err(e) => ui.set_rail_toast(SharedString::from(format!(
+                                "Failed to launch VM Studio: {e}"
+                            ))),
+                        }
+                    } else {
+                        ui.set_rail_toast(SharedString::from("Opened VM Studio"));
+                    }
                     ui.invoke_toggle_action_deck();
                 } else {
                     ui.set_rail_toast(SharedString::from(format!("Opened {id}")));
@@ -881,15 +940,21 @@ fn run_kms_shell(
         }
     }
 
+    let wayland_socket_name = listener
+        .as_ref()
+        .and_then(|l| l.socket_name())
+        .map(|s| s.to_string_lossy().into_owned());
     let ui = HyperShellWindow::new()?;
     apply_theme_to_ui(&ui, &theme_outcome.theme);
     let rt = Rc::new(RefCell::new(ShellRuntime {
         compositor,
         bridge,
         mock_mode: cli.mock,
+        wayland_socket_name,
         vms: Vec::new(),
         snapshots: Vec::new(),
         captures: Vec::new(),
+        monitors: Vec::new(),
         vmm_connected: true,
         vmm_error: None,
         sys: SystemStatus::read(cli.mock, None),
@@ -965,15 +1030,21 @@ fn run_winit_shell(
         }
     }
 
+    let wayland_socket_name = listener
+        .as_ref()
+        .and_then(|l| l.socket_name())
+        .map(|s| s.to_string_lossy().into_owned());
     let ui = HyperShellWindow::new()?;
     apply_theme_to_ui(&ui, &theme_outcome.theme);
     let rt = Rc::new(RefCell::new(ShellRuntime {
         compositor,
         bridge,
         mock_mode: cli.mock,
+        wayland_socket_name,
         vms: Vec::new(),
         snapshots: Vec::new(),
         captures: Vec::new(),
+        monitors: Vec::new(),
         vmm_connected: true,
         vmm_error: None,
         sys: SystemStatus::read(cli.mock, None),
@@ -1108,9 +1179,11 @@ mod tests {
             compositor,
             bridge,
             mock_mode: true,
+            wayland_socket_name: None,
             vms,
             snapshots: Vec::new(),
             captures: Vec::new(),
+            monitors: Vec::new(),
             vmm_connected: true,
             vmm_error: None,
             sys: SystemStatus::read(true, None),
@@ -1248,6 +1321,9 @@ mod tests {
             fn delete_capture(&mut self, _: &str, _: &str) -> Result<(), String> {
                 Err("disconnected".into())
             }
+            fn assurance_status(&mut self) -> Result<Vec<AssuranceMonitorSummary>, String> {
+                Err("disconnected".into())
+            }
         }
 
         let (_d2, c2) = HyperShellState::new(1280, 760).unwrap();
@@ -1256,9 +1332,11 @@ mod tests {
             compositor: c2,
             bridge: Box::new(FailingBridge),
             mock_mode: false,
+            wayland_socket_name: None,
             vms: Vec::new(),
             snapshots: Vec::new(),
             captures: Vec::new(),
+            monitors: Vec::new(),
             vmm_connected: true,
             vmm_error: None,
             sys: SystemStatus::read(true, None),
@@ -1267,6 +1345,40 @@ mod tests {
         assert!(!err_ui.get_vmm_connected());
         assert!(err_ui.get_vmm_error().contains("SO_PEERCRED"));
         assert!(err_ui.get_vmm_error().contains("hyperos"));
+
+        // S3: Search "science" in Action Deck and launch Science Lab preset
+        ui.invoke_toggle_action_deck();
+        ui.invoke_deck_query_changed(SharedString::from("science"));
+        assert!(ui.get_deck_results().row_count() >= 1);
+        ui.invoke_launch_preset(SharedString::from("science-lab"));
+        assert!(!ui.get_action_deck_visible());
+        assert_eq!(ui.get_space_pills().row_count(), 5);
+
+        // R3: Assurance monitor violation surfaces danger toast, top-bar badge, and Space pill indicator
+        let (_d3, c3) = HyperShellState::new(1280, 760).unwrap();
+        let mut vio_bridge = MockShellVmmBridge::with_sample_spaces();
+        vio_bridge.simulate_violation("HYP001");
+        let vio_ui = HyperShellWindow::new().unwrap();
+        let vio_rt = Rc::new(RefCell::new(ShellRuntime {
+            compositor: c3,
+            bridge: Box::new(vio_bridge),
+            mock_mode: true,
+            wayland_socket_name: None,
+            vms: Vec::new(),
+            snapshots: Vec::new(),
+            captures: Vec::new(),
+            monitors: Vec::new(),
+            vmm_connected: true,
+            vmm_error: None,
+            sys: SystemStatus::read(true, None),
+        }));
+        wire_shell(&vio_ui, vio_rt);
+        assert!(vio_ui.get_assurance_has_violation());
+        assert!(vio_ui.get_rail_toast_error());
+        assert!(vio_ui.get_rail_toast().contains("HYP001"));
+        assert!((0..vio_ui.get_space_pills().row_count())
+            .filter_map(|i| vio_ui.get_space_pills().row_data(i))
+            .any(|p| p.assurance_violated));
 
         // Verify C4 data-only JSON themes (Obsidian + Daylight) & origin color isolation
         let obsidian =

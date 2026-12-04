@@ -132,6 +132,21 @@ pub struct CaptureSummary {
     pub bytes: u64,
 }
 
+/// Exact `ARCHITECTURE.md` R2 Runtime Assurance monitor wire schema.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssuranceMonitorSummary {
+    pub id: String,
+    pub requirement: String,
+    pub state: String,
+}
+
+impl AssuranceMonitorSummary {
+    pub fn is_violated(&self) -> bool {
+        self.state == "violated"
+    }
+}
+
 /// Format capture byte counter in human-readable IEC units.
 pub fn format_capture_bytes(bytes: u64) -> String {
     if bytes < 1024 {
@@ -173,6 +188,12 @@ struct ListCapturesResult {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct AssuranceStatusResult {
+    monitors: Vec<AssuranceMonitorSummary>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct EmptyResult {}
 
 #[derive(Debug, Deserialize)]
@@ -198,16 +219,23 @@ pub enum EnvironmentPreset {
     DisposableBrowser,
     WorkPod,
     OfflineVault,
+    ScienceLab,
 }
 
 impl EnvironmentPreset {
-    pub const ALL: [Self; 3] = [Self::DisposableBrowser, Self::WorkPod, Self::OfflineVault];
+    pub const ALL: [Self; 4] = [
+        Self::DisposableBrowser,
+        Self::WorkPod,
+        Self::OfflineVault,
+        Self::ScienceLab,
+    ];
 
     pub fn id(self) -> &'static str {
         match self {
             Self::DisposableBrowser => "disposable-browser",
             Self::WorkPod => "work-pod",
             Self::OfflineVault => "offline-vault",
+            Self::ScienceLab => "science-lab",
         }
     }
 
@@ -216,6 +244,7 @@ impl EnvironmentPreset {
             Self::DisposableBrowser => "Disposable Browser",
             Self::WorkPod => "Work Pod",
             Self::OfflineVault => "Offline Vault",
+            Self::ScienceLab => "Science Lab",
         }
     }
 
@@ -224,6 +253,7 @@ impl EnvironmentPreset {
             Self::DisposableBrowser => "NAT · Internet Only · Resets disk on close",
             Self::WorkPod => "NAT · Internet Only · Daily apps & snapshots",
             Self::OfflineVault => "Isolated · Offline · Air-gapped private files",
+            Self::ScienceLab => "NAT · Internet Only · Full desktop · Jupyter, GMAT, OpenMDAO, CEA",
         }
     }
 
@@ -232,6 +262,7 @@ impl EnvironmentPreset {
             Self::DisposableBrowser => "alpine-3-21-virtio",
             Self::WorkPod => "debian-12-slim-virtio",
             Self::OfflineVault => "alpine-3-21-virtio",
+            Self::ScienceLab => "science-lab-virtio",
         }
     }
 
@@ -240,6 +271,7 @@ impl EnvironmentPreset {
             Self::DisposableBrowser => "nat",
             Self::WorkPod => "nat",
             Self::OfflineVault => "isolated",
+            Self::ScienceLab => "nat",
         }
     }
 
@@ -248,6 +280,7 @@ impl EnvironmentPreset {
             Self::DisposableBrowser => 2,
             Self::WorkPod => 2,
             Self::OfflineVault => 1,
+            Self::ScienceLab => 2,
         }
     }
 
@@ -256,6 +289,7 @@ impl EnvironmentPreset {
             Self::DisposableBrowser => 1024,
             Self::WorkPod => 1536,
             Self::OfflineVault => 512,
+            Self::ScienceLab => 2048,
         }
     }
 
@@ -264,6 +298,7 @@ impl EnvironmentPreset {
             Self::DisposableBrowser => 256,
             Self::WorkPod => 512,
             Self::OfflineVault => 256,
+            Self::ScienceLab => 1024,
         }
     }
 
@@ -276,6 +311,7 @@ impl EnvironmentPreset {
             Self::DisposableBrowser => "#06b6d4",
             Self::WorkPod => "#10b981",
             Self::OfflineVault => "#f59e0b",
+            Self::ScienceLab => "#8b5cf6",
         }
     }
 }
@@ -310,6 +346,7 @@ pub trait ShellVmmBridge {
     fn stop_capture(&mut self, vm_id: &str) -> Result<CaptureSummary, String>;
     fn list_captures(&mut self, vm_id: &str) -> Result<Vec<CaptureSummary>, String>;
     fn delete_capture(&mut self, vm_id: &str, capture_id: &str) -> Result<(), String>;
+    fn assurance_status(&mut self) -> Result<Vec<AssuranceMonitorSummary>, String>;
     fn tick_mock_captures(&mut self) {}
 }
 
@@ -528,6 +565,11 @@ impl ShellVmmBridge for UnixVmmBridge {
         )?;
         Ok(())
     }
+
+    fn assurance_status(&mut self) -> Result<Vec<AssuranceMonitorSummary>, String> {
+        let res: AssuranceStatusResult = self.call("assurance_status", serde_json::json!({}))?;
+        Ok(res.monitors)
+    }
 }
 
 /// In-memory `--mock` VMM bridge pre-populated with realistic HyperOS Spaces.
@@ -535,6 +577,7 @@ pub struct MockShellVmmBridge {
     vms: BTreeMap<String, VmSummary>,
     snapshots: Vec<SnapshotSummary>,
     captures: Vec<CaptureSummary>,
+    monitors: Vec<AssuranceMonitorSummary>,
 }
 
 impl MockShellVmmBridge {
@@ -590,10 +633,37 @@ impl MockShellVmmBridge {
             state: "stopped".into(),
             bytes: 32_768,
         }];
+        let monitors = vec![
+            AssuranceMonitorSummary {
+                id: "HYP001".into(),
+                requirement:
+                    "host shall always satisfy nat_spaces_lan_blocked = nat_spaces_running".into(),
+                state: "ok".into(),
+            },
+            AssuranceMonitorSummary {
+                id: "HYP002".into(),
+                requirement: "host shall always satisfy reserved_ram_mib <= ram_budget_mib".into(),
+                state: "ok".into(),
+            },
+            AssuranceMonitorSummary {
+                id: "HYP003".into(),
+                requirement: "host shall always satisfy largest_capture_bytes <= 268435456".into(),
+                state: "ok".into(),
+            },
+        ];
         Self {
             vms,
             snapshots,
             captures,
+            monitors,
+        }
+    }
+
+    pub fn simulate_violation(&mut self, id: &str) {
+        for m in &mut self.monitors {
+            if m.id == id {
+                m.state = "violated".into();
+            }
         }
     }
 }
@@ -829,6 +899,10 @@ impl ShellVmmBridge for MockShellVmmBridge {
         }
         self.captures.remove(pos);
         Ok(())
+    }
+
+    fn assurance_status(&mut self) -> Result<Vec<AssuranceMonitorSummary>, String> {
+        Ok(self.monitors.clone())
     }
 
     fn tick_mock_captures(&mut self) {

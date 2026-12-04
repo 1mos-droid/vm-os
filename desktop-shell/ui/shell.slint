@@ -14,6 +14,7 @@ export struct SpacePill {
     network-badge: string,
     disposable: bool,
     capturing: bool,
+    assurance-violated: bool,
     accent: color,
     active: bool,
     running: bool,
@@ -67,7 +68,7 @@ export component HyperShellWindow inherits Window {
     default-font-size: Theme.font-base;
     background: Theme.window-bg;
 
-        in property <[SpacePill]> space-pills: [];
+    in property <[SpacePill]> space-pills: [];
     in property <string> active-space-key: "host";
     in property <string> host-zram-label: "RAM 310 / 4096M · ZRAM 142M";
     in property <float> host-ram-ratio: 0.15;
@@ -79,6 +80,8 @@ export component HyperShellWindow inherits Window {
     in property <int> display-scale-pct: 100;
     in property <bool> global-offline-shield: false;
     in property <string> rail-toast: "";
+    in property <bool> rail-toast-error: false;
+    in property <bool> assurance-has-violation: false;
     in property <bool> vmm-connected: true;
     in property <string> vmm-error: "";
 
@@ -400,6 +403,12 @@ export component HyperShellWindow inherits Window {
                                 color: Theme.danger;
                                 y: (parent.height - self.height) / 2;
                             }
+                            if pill.assurance-violated : Icon {
+                                name: "shield";
+                                size: 12px;
+                                color: Theme.danger;
+                                y: (parent.height - self.height) / 2;
+                            }
                         }
                         pill-ta := TouchArea {
                             mouse-cursor: pointer;
@@ -409,6 +418,12 @@ export component HyperShellWindow inherits Window {
                 }
 
                 Rectangle { horizontal-stretch: 1; }
+
+                if root.assurance-has-violation : Chip {
+                    text: "Assurance violation";
+                    tone: "danger";
+                    icon: "shield";
+                }
 
                 if !root.vmm-connected : Chip {
                     text: "VM service offline";
@@ -569,7 +584,8 @@ export component HyperShellWindow inherits Window {
 
         if root.rail-toast != "" : Toast {
             text: root.rail-toast;
-            width: Math.min(480px, parent.width - 48px);
+            error: root.rail-toast-error;
+            width: Math.min(540px, parent.width - 48px);
             x: (parent.width - self.width) / 2;
             y: root.bar-h + (!root.vmm-connected && root.vmm-error != "" ? 60px : 12px);
         }
