@@ -111,7 +111,9 @@ for symbol in ('BR2_x86_64', 'BR2_x86_corei7', 'BR2_CCACHE',
                'BR2_INIT_NONE', 'BR2_SYSTEM_BIN_SH_DASH',
                'BR2_LINUX_KERNEL_INSTALL_TARGET',
                'BR2_PACKAGE_BUSYBOX', 'BR2_PACKAGE_RUNIT', 'BR2_PACKAGE_VMM_DAEMON',
-               'BR2_PACKAGE_CROSVM', 'BR2_PACKAGE_JQ', 'BR2_PACKAGE_SOCAT',
+               'BR2_PACKAGE_CROSVM', 'BR2_PACKAGE_CRYPTSETUP',
+               'BR2_PACKAGE_OPENSSL', 'BR2_PACKAGE_LIBOPENSSL_BIN',
+               'BR2_PACKAGE_JQ', 'BR2_PACKAGE_SOCAT',
                'BR2_PACKAGE_BTRFS_PROGS', 'BR2_PACKAGE_IPROUTE2', 'BR2_PACKAGE_NFTABLES',
                'BR2_PACKAGE_UTIL_LINUX', 'BR2_PACKAGE_UTIL_LINUX_BINARIES',
                'BR2_PACKAGE_UTIL_LINUX_PARTX', 'BR2_TARGET_GRUB2',
@@ -125,6 +127,7 @@ for symbol in ('KVM', 'KVM_INTEL', 'KVM_AMD', 'ZRAM', 'ZRAM_BACKEND_ZSTD', 'KSM'
                'VIRTIO_PCI', 'VIRTIO_BLK', 'VIRTIO_NET', 'VIRTIO_BALLOON',
                'VIRTIO_CONSOLE', 'VSOCKETS', 'VIRTIO_VSOCKETS', 'BTRFS_FS',
                'ETHERNET', 'E1000', 'E1000E', 'R8169', 'DM_VERITY', 'CRYPTO_SHA256',
+               'TCG_TPM', 'TCG_TIS', 'TCG_CRB',
                'EFI', 'EFI_STUB', 'EFI_PARTITION', 'MSDOS_PARTITION',
                'BLK_DEV_INITRD', 'RD_ZSTD', 'VFAT_FS',
                'USB_SUPPORT', 'USB_XHCI_HCD', 'USB_STORAGE', 'USB_UAS',
@@ -248,6 +251,7 @@ if args:
 else:
     print('PASS: source configuration and shell checks')
 PY
+python3 "$repo/assurance/tools/generate_lustre.py" --check
 if command -v z3 >/dev/null 2>&1; then
     python3 "$repo/assurance/tools/check_realizability.py"
 fi

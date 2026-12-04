@@ -87,17 +87,44 @@ def import_into(source, base):
     return manifest['image_id']
 
 
+def load_release_catalog_module():
+    import importlib.util
+
+    catalog_script = Path(__file__).resolve().with_name('release-catalog.py')
+    spec = importlib.util.spec_from_file_location('release_catalog', catalog_script)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def verify_guest_against_catalog(manifest: dict, catalog_path: Path, pubkey_path: Path | None, allow_unsigned: bool = False) -> None:
+    rc = load_release_catalog_module()
+    catalog = rc.verify_signed_catalog(catalog_path, pubkey_path, allow_unsigned=allow_unsigned)
+    entry = rc.find_guest_entry(catalog, manifest['image_id'])
+    if entry is None:
+        raise ValueError(f"guest image {manifest['image_id']!r} not listed in release catalog")
+    if entry['sha256'] != manifest['sha256']:
+        raise ValueError(
+            f"guest image {manifest['image_id']!r} sha256 {manifest['sha256']} "
+            f"does not match signed catalog entry {entry['sha256']}"
+        )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('guest', type=Path, help='builder output directory with manifest.json and disk.raw')
     parser.add_argument('image', type=Path, help='offline hyperos.img (never a mounted/running disk)')
+    parser.add_argument('--catalog', type=Path, default=None, help='signed release-catalog.json to authenticate guest digest')
+    parser.add_argument('--pubkey', type=Path, default=None, help='Ed25519 public key PEM (required with --catalog)')
     args = parser.parse_args()
     if os.geteuid() != 0:
         parser.error('loop mounting requires root; run with sudo')
     # Reject invalid input before attaching or mounting the destination.
-    read_manifest(args.guest)
+    manifest = read_manifest(args.guest)
+    if args.catalog is not None:
+        verify_guest_against_catalog(manifest, args.catalog, args.pubkey)
     with open_regular(args.guest / 'disk.raw') as disk:
-        if checksum(disk) != read_manifest(args.guest)['sha256']:
+        if checksum(disk) != manifest['sha256']:
             parser.error('guest disk checksum mismatch')
     if subprocess.check_output(['losetup', '-j', str(args.image.resolve())], text=True).strip():
         parser.error('destination image is already attached to a loop device')

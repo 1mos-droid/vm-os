@@ -1,9 +1,6 @@
 # Verified boot and A/B update design (B5)
 
-Status: design for review, as required by `docs/REVIEW_FIXES.md` B5. The current
-image has neither authenticated boot nor A/B updates. This document does not
-change its boot chain or disk layout. Implement this in a separate change after
-the signing and disk migration choices below are reviewed.
+Status: design specification and active software implementation (`scripts/build-verity-ab.sh`, `initramfs/init`, `usr/sbin/hyperos-update`, `etc/sv/boot-health/run`, `scripts/release-catalog.py`). The single-root `hyperos.img` image remains the default CI disk layout; verified A/B images (`hyperos-ab.img`) and signed update bundles are built via `scripts/build-verity-ab.sh`.
 
 ## Boot chain and trust
 
@@ -85,3 +82,10 @@ Review choices: release certificate enrollment/revocation, GRUB's exact locked
 UKI chain, root slot capacity, initial migration support, and TPM anti-rollback
 policy. No production signing keys or destructive disk migration are supplied
 by this design.
+
+## Implemented components
+
+- **Verified A/B image & update builder ([`scripts/build-verity-ab.sh`](../scripts/build-verity-ab.sh)):** Generates 4-partition A/B disk images (`HYPEROS_EFI`, verified EROFS + `dm-verity` root A, standby root B, expandable `HYPEROS_DATA`), a 1024-byte `/EFI/BOOT/grubenv` (`tries_left` 3 -> 2 -> 1 -> automatic `last_good_slot` fallback), `security_version`, and optional Ed25519 `update-manifest.json.sig` (`--bundle-signing-key`).
+- **A/B updater & TPM anti-rollback policy ([`usr/sbin/hyperos-update`](rootfs-overlay/usr/sbin/hyperos-update)):** Preserves per-slot `verity_offset_{a,b}` and `security_version_{a,b}` across `apply` / `confirm-boot` / `rollback`, verifies Ed25519 `.sig` files when configured (`--require-signature`, `--pubkey`, or `/etc/hyperos/keys/release-pub.pem`), rejects `security_version < min_security_version`, inspects TPM 2.0 `/dev/tpmrm0` + `/sys/class/tpm/tpm0/pcr-sha256/*` (`CONFIG_TCG_TPM=y`, `CONFIG_TCG_TIS=y`, `CONFIG_TCG_CRB=y`), and records confirmed PCR measurements in `/var/lib/hyperos/rollback-policy.json`.
+- **Ed25519 signed release catalog ([`scripts/release-catalog.py`](../scripts/release-catalog.py)):** Signs and verifies guest base images, declarative app manifests, and A/B OS release metadata with monotonic `catalog_seq`, integrated into `import-guest-image.py`, `install-app-manifest.py`, and `vm-control-ui`.
+

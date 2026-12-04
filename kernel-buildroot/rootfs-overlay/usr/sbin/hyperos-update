@@ -2,13 +2,15 @@
 # HyperOS verified A/B system updater (VERIFIED_BOOT.md / B5).
 #
 # Enforces all VERIFIED_BOOT.md safety invariants:
-#   - Must run as root with an exclusive lock (no concurrent updates).
+#   - Must run as root with an exclusive lock for `apply`, `confirm-boot`, `rollback`.
 #   - Rejects Stateless RAM-Only mode.
 #   - Never trusts a user-supplied block device path or overwrites the active slot.
-#   - Verifies bundle manifest SHA-256 digests and sizes before opening any partition.
-#   - Writes and fsyncs the inactive root slot, reads it back to verify its digest,
-#     atomically installs the matching kernel/UKI on the ESP, and only then updates
-#     GRUB pending_slot + tries_left=3.
+#   - Verifies bundle manifest SHA-256 digests, sizes, optional Ed25519 signature
+#     (`update-manifest.json.sig`), and monotonic `security_version` anti-rollback
+#     before opening any partition for writing.
+#   - Inspects TPM 2.0 (`/dev/tpmrm0` + `/sys/class/tpm/tpm0/pcr-sha256/*`) when
+#     configured (`--require-tpm`) and records confirmed PCR measurements alongside
+#     `min_security_version` in `/var/lib/hyperos/rollback-policy.json` and 1024B grubenv.
 set -eu
 export PATH=/sbin:/bin:/usr/sbin:/usr/bin
 
@@ -17,16 +19,27 @@ SLOT_B_PARTUUID="48595045-0000-4000-8000-000000000004"
 ESP_LABEL="HYPEROS_EFI"
 LOCK_FILE="/run/hyperos/update.lock"
 STATE_ENV_REL="EFI/BOOT/hyperos-ab.env"
+GRUBENV_REL="EFI/BOOT/grubenv"
+DEFAULT_PUBKEY="/etc/hyperos/keys/release-pub.pem"
+DEFAULT_POLICY_FILE="/var/lib/hyperos/rollback-policy.json"
 
 usage() {
     cat <<'EOF'
-Usage: hyperos-update <command> [args]
+Usage: hyperos-update <command> [options] [args]
 
 Commands:
-  status                    Show current A/B slot, boot mode, and pending update state
-  apply <bundle-dir>        Verify and install an A/B update bundle into the inactive slot
-  confirm-boot              Mark the currently booted pending slot as healthy/active
-  rollback                  Switch pending boot back to the last-known-good slot
+  status                          Show A/B slot, boot mode, dm-verity, and rollback epoch
+  tpm-status                      Show TPM 2.0 device, SHA-256 PCR bank, and rollback policy
+  verify-bundle [opts] <dir>      Verify bundle digests, Ed25519 signature, and anti-rollback floor
+  apply [opts] <bundle-dir>       Verify and install an A/B update bundle into the inactive slot
+  confirm-boot                    Mark the currently booted pending slot healthy & raise floor
+  rollback                        Schedule rollback to the other slot if allowed by rollback policy
+
+Options (for `apply` / `verify-bundle` / `tpm-status`):
+  --pubkey <PEM>                  Ed25519 public key PEM (or set HYPEROS_RELEASE_PUBKEY)
+  --require-signature             Fail closed if `update-manifest.json.sig` or public key is missing
+  --require-tpm                   Require active TPM 2.0 `/dev/tpmrm0` and readable PCR 7
+  --policy-file <PATH>            Override rollback policy JSON path (unprivileged `verify-bundle`/`tpm-status` only)
 EOF
 }
 
@@ -82,7 +95,9 @@ slot_partuuid() {
 mount_esp() {
     esp_mnt=$1
     esp_dev=$(blkid -t "LABEL=$ESP_LABEL" -o device 2>/dev/null | head -n 1 || true)
-    [ -n "$esp_dev" ] && [ -b "$esp_dev" ] || die "ESP (LABEL=$ESP_LABEL) not found"
+    if [ -z "$esp_dev" ] || [ ! -b "$esp_dev" ]; then
+        die "ESP (LABEL=$ESP_LABEL) not found"
+    fi
     mkdir -p "$esp_mnt"
     mount -t vfat -o rw,sync "$esp_dev" "$esp_mnt" || die "failed to mount ESP $esp_dev"
 }
@@ -90,29 +105,85 @@ mount_esp() {
 read_env_key() {
     file=$1
     key=$2
-    [ -r "$file" ] || return 0
-    sed -n "s/^${key}=//p" "$file" | head -n 1
+    default_val=${3:-}
+    if [ -r "$file" ]; then
+        found=$(sed -n "s/^${key}=//p" "$file" | head -n 1 || true)
+        if [ -n "$found" ]; then
+            printf '%s\n' "$found"
+            return 0
+        fi
+    fi
+    printf '%s\n' "$default_val"
+}
+
+load_ab_field() {
+    esp_mnt=$1
+    key=$2
+    default_val=${3:-}
+    val=$(read_env_key "$esp_mnt/$GRUBENV_REL" "$key" "")
+    if [ -z "$val" ]; then
+        val=$(read_env_key "$esp_mnt/$STATE_ENV_REL" "$key" "$default_val")
+    fi
+    printf '%s\n' "$val"
 }
 
 write_ab_env_atomic() {
-    env_file=$1
+    esp_mnt=$1
     active=$2
     pending=$3
     tries=$4
     last_good=$5
-    verity_a=$6
-    verity_b=$7
-    tmp="${env_file}.tmp.$$"
-    cat > "$tmp" <<EOF
+    va=$6
+    vb=$7
+    oa=$8
+    ob=$9
+    shift 9
+    sa=$1
+    sb=$2
+    min_sec=$3
+
+    env_file="$esp_mnt/$STATE_ENV_REL"
+    grubenv_file="$esp_mnt/$GRUBENV_REL"
+    env_tmp="${env_file}.tmp.$$"
+    grub_tmp="${grubenv_file}.tmp.$$"
+
+    mkdir -p "$(dirname "$env_file")"
+
+    cat > "$env_tmp" <<EOF
 active_slot=${active}
 pending_slot=${pending}
 tries_left=${tries}
 last_good_slot=${last_good}
-verity_hash_a=${verity_a}
-verity_hash_b=${verity_b}
+verity_hash_a=${va}
+verity_hash_b=${vb}
+verity_offset_a=${oa}
+verity_offset_b=${ob}
+security_version_a=${sa}
+security_version_b=${sb}
+min_security_version=${min_sec}
 EOF
-    sync "$tmp" 2>/dev/null || sync
-    mv -f "$tmp" "$env_file"
+    sync "$env_tmp" 2>/dev/null || sync
+    mv -f "$env_tmp" "$env_file"
+
+    # Maintain valid 1024-byte GRUB environment block (`load_env`/`save_env`).
+    {
+        printf '# GRUB Environment Block\n'
+        printf 'active_slot=%s\n' "$active"
+        printf 'pending_slot=%s\n' "$pending"
+        printf 'tries_left=%s\n' "$tries"
+        printf 'last_good_slot=%s\n' "$last_good"
+        printf 'verity_hash_a=%s\n' "$va"
+        printf 'verity_hash_b=%s\n' "$vb"
+        printf 'verity_offset_a=%s\n' "$oa"
+        printf 'verity_offset_b=%s\n' "$ob"
+        printf 'security_version_a=%s\n' "$sa"
+        printf 'security_version_b=%s\n' "$sb"
+        printf 'min_security_version=%s\n' "$min_sec"
+        head -c 1024 /dev/zero | tr '\0' '#'
+    } | head -c 1024 > "$grub_tmp"
+    [ "$(wc -c < "$grub_tmp")" -eq 1024 ] || die "generated grubenv is not 1024 bytes"
+    sync "$grub_tmp" 2>/dev/null || sync
+    mv -f "$grub_tmp" "$grubenv_file"
     sync
 }
 
@@ -122,7 +193,212 @@ require_persistent_root() {
     [ "$mode" != "stateless" ] || die "updates are forbidden in Stateless RAM-Only mode"
 }
 
+read_pcr_sha256() {
+    pcr_idx=$1
+    pcr_path="/sys/class/tpm/tpm0/pcr-sha256/${pcr_idx}"
+    if [ -r "$pcr_path" ]; then
+        tr -d ' \t\r\n' < "$pcr_path" 2>/dev/null || true
+    fi
+}
+
+check_tpm_requirements() {
+    require_tpm=$1
+    [ "$require_tpm" -eq 1 ] || return 0
+    [ -c /dev/tpmrm0 ] || die "TPM 2.0 resource manager /dev/tpmrm0 unavailable (--require-tpm)"
+    pcr7=$(read_pcr_sha256 7)
+    [ -n "$pcr7" ] || die "TPM 2.0 SHA-256 PCR 7 unreadable under /sys/class/tpm/tpm0/pcr-sha256/7"
+    printf '%s' "$pcr7" | grep -Eq '^[0-9a-fA-F]{64}$' || die "invalid TPM 2.0 PCR 7 format"
+    case "$pcr7" in
+        0000000000000000000000000000000000000000000000000000000000000000|\
+ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff|\
+FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF)
+            die "TPM 2.0 PCR 7 holds uninitialized trivial digest ($pcr7)"
+            ;;
+    esac
+}
+
+read_policy_min_secver() {
+    policy_path=$1
+    if [ -r "$policy_path" ] && command -v jq >/dev/null 2>&1; then
+        val=$(jq -er '.min_security_version // 0' "$policy_path" 2>/dev/null || echo "0")
+        case "$val" in
+            *[!0-9]*|'') echo "0" ;;
+            *) echo "$val" ;;
+        esac
+    else
+        echo "0"
+    fi
+}
+
+write_policy_file() {
+    policy_path=$1
+    min_sec=$2
+    confirmed_slot=$3
+    pcr0=$(read_pcr_sha256 0)
+    pcr4=$(read_pcr_sha256 4)
+    pcr7=$(read_pcr_sha256 7)
+    policy_dir=$(dirname "$policy_path")
+    mkdir -p "$policy_dir"
+    tmp="${policy_path}.tmp.$$"
+    jq -n \
+        --argjson min_sec "$min_sec" \
+        --arg slot "$confirmed_slot" \
+        --arg pcr0 "$pcr0" \
+        --arg pcr4 "$pcr4" \
+        --arg pcr7 "$pcr7" \
+        --arg updated_at "$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo 'unknown')" \
+        '{
+            schema_version: 1,
+            min_security_version: $min_sec,
+            last_confirmed_slot: $slot,
+            tpm_pcr_sha256: { pcr0: $pcr0, pcr4: $pcr4, pcr7: $pcr7 },
+            updated_at: $updated_at
+        }' > "$tmp"
+    chmod 0644 "$tmp"
+    sync "$tmp" 2>/dev/null || sync
+    mv -f "$tmp" "$policy_path"
+}
+
+verify_bundle_contents() {
+    bundle=$1
+    pubkey=$2
+    req_sig=$3
+    req_tpm=$4
+    policy_file=$5
+    esp_min_sec=${6:-0}
+
+    [ -d "$bundle" ] || die "bundle directory not found: $bundle"
+    manifest="$bundle/update-manifest.json"
+    [ -f "$manifest" ] || die "missing update-manifest.json in bundle"
+    [ ! -L "$manifest" ] || die "update-manifest.json must not be a symlink"
+
+    # Signature enforcement: fail closed if --require-signature OR a release public key is configured.
+    if [ -n "$pubkey" ] || [ "$req_sig" -eq 1 ]; then
+        [ -n "$pubkey" ] || die "release signature required but no Ed25519 public key configured"
+        [ -r "$pubkey" ] || die "unreadable release public key: $pubkey"
+        command -v openssl >/dev/null 2>&1 || die "openssl binary unavailable to verify bundle signature"
+        sig_b64="$bundle/update-manifest.json.sig"
+        if [ ! -f "$sig_b64" ] || [ -L "$sig_b64" ]; then
+            die "missing or symlinked update-manifest.json.sig"
+        fi
+        raw_sig=$(mktemp "${TMPDIR:-/tmp}/hyperos-sig.XXXXXX")
+        if ! openssl base64 -d -in "$sig_b64" -out "$raw_sig" 2>/dev/null; then
+            rm -f "$raw_sig"
+            die "malformed base64 signature in $sig_b64"
+        fi
+        if ! openssl pkeyutl -verify -pubin -inkey "$pubkey" -rawin -in "$manifest" -sigfile "$raw_sig" >/dev/null 2>&1; then
+            rm -f "$raw_sig"
+            die "Ed25519 signature verification failed for $manifest"
+        fi
+        rm -f "$raw_sig"
+    fi
+
+    check_tpm_requirements "$req_tpm"
+
+    # Validate manifest fields strictly before opening any partition for writing.
+    arch=$(jq -er '.arch' "$manifest")
+    [ "$arch" = "x86_64" ] || die "unsupported architecture in manifest: $arch"
+    root_sha=$(jq -er '.root_image.sha256' "$manifest")
+    root_size=$(jq -er '.root_image.size_bytes' "$manifest")
+    verity_hash=$(jq -er '.verity.root_hash' "$manifest")
+    verity_offset=$(jq -er '.verity.hash_offset' "$manifest")
+    sec_ver=$(jq -er '.security_version // 1' "$manifest")
+    kernel_sha=$(jq -er '.kernel.sha256' "$manifest")
+    initrd_sha=$(jq -er '.initramfs.sha256' "$manifest")
+
+    printf '%s' "$root_sha" | grep -Eq '^[0-9a-f]{64}$' || die "invalid root_image sha256"
+    printf '%s' "$verity_hash" | grep -Eq '^[0-9a-f]{64}$' || die "invalid verity root_hash"
+    printf '%s' "$kernel_sha" | grep -Eq '^[0-9a-f]{64}$' || die "invalid kernel sha256"
+    printf '%s' "$initrd_sha" | grep -Eq '^[0-9a-f]{64}$' || die "invalid initramfs sha256"
+    case "$verity_offset" in
+        ''|*[!0-9]*) die "invalid verity hash_offset: $verity_offset" ;;
+    esac
+    case "$sec_ver" in
+        ''|*[!0-9]*|0) die "invalid security_version (must be positive integer): $sec_ver" ;;
+    esac
+    case "$esp_min_sec" in
+        ''|*[!0-9]*) esp_min_sec=0 ;;
+    esac
+
+    policy_min=$(read_policy_min_secver "$policy_file")
+    floor=$policy_min
+    if [ "$esp_min_sec" -gt "$floor" ]; then
+        floor=$esp_min_sec
+    fi
+    if [ "$sec_ver" -lt "$floor" ]; then
+        die "anti-rollback violation: bundle security_version ($sec_ver) < policy minimum ($floor)"
+    fi
+
+    root_img="$bundle/rootfs-verity.img"
+    kernel_img="$bundle/bzImage"
+    initrd_img="$bundle/initramfs.cpio.zst"
+    if [ ! -f "$root_img" ] || [ ! -f "$kernel_img" ] || [ ! -f "$initrd_img" ]; then
+        die "incomplete update bundle (missing rootfs-verity.img, bzImage, or initramfs.cpio.zst)"
+    fi
+
+    actual_root_size=$(wc -c < "$root_img")
+    [ "$actual_root_size" -eq "$root_size" ] || die "root image size mismatch"
+
+    echo "hyperos-update: verifying bundle digests (security_version=$sec_ver)..."
+    [ "$(sha256sum "$root_img" | awk '{print $1}')" = "$root_sha" ] || die "root image SHA-256 mismatch"
+    [ "$(sha256sum "$kernel_img" | awk '{print $1}')" = "$kernel_sha" ] || die "kernel SHA-256 mismatch"
+    [ "$(sha256sum "$initrd_img" | awk '{print $1}')" = "$initrd_sha" ] || die "initramfs SHA-256 mismatch"
+}
+
 cmd=${1:-status}
+if [ "$#" -gt 0 ]; then
+    shift
+fi
+
+OPT_PUBKEY=${HYPEROS_RELEASE_PUBKEY:-}
+if [ -z "$OPT_PUBKEY" ] && [ -r "$DEFAULT_PUBKEY" ]; then
+    OPT_PUBKEY="$DEFAULT_PUBKEY"
+fi
+OPT_REQUIRE_SIG=0
+OPT_REQUIRE_TPM=0
+if [ "${HYPEROS_REQUIRE_TPM:-0}" = "1" ]; then
+    OPT_REQUIRE_TPM=1
+fi
+OPT_POLICY_FILE="$DEFAULT_POLICY_FILE"
+POSITIONAL_BUNDLE=""
+
+parse_bundle_opts() {
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --pubkey)
+                [ "$#" -ge 2 ] || die "--pubkey requires a path"
+                OPT_PUBKEY=$2
+                shift 2
+                ;;
+            --require-signature)
+                OPT_REQUIRE_SIG=1
+                shift
+                ;;
+            --require-tpm)
+                OPT_REQUIRE_TPM=1
+                shift
+                ;;
+            --policy-file)
+                [ "$#" -ge 2 ] || die "--policy-file requires a path"
+                OPT_POLICY_FILE=$2
+                shift 2
+                ;;
+            -h|--help)
+                usage
+                exit 0
+                ;;
+            -*)
+                die "unknown option: $1"
+                ;;
+            *)
+                [ -z "$POSITIONAL_BUNDLE" ] || die "unexpected extra argument: $1"
+                POSITIONAL_BUNDLE=$1
+                shift
+                ;;
+        esac
+    done
+}
+
 case "$cmd" in
     -h|--help)
         usage
@@ -131,13 +407,40 @@ case "$cmd" in
     status)
         mode=$(cat /etc/hyperos-boot-mode 2>/dev/null || echo "unknown")
         slot=$(current_slot || echo "single-slot")
+        min_sec=$(read_policy_min_secver "$DEFAULT_POLICY_FILE")
         echo "boot_mode: $mode"
         echo "running_slot: $slot"
+        echo "min_security_version: $min_sec"
         if grep -q 'hyperos.verity_root_hash=' /proc/cmdline 2>/dev/null; then
             echo "dm_verity: active"
         else
             echo "dm_verity: inactive"
         fi
+        exit 0
+        ;;
+    tpm-status)
+        parse_bundle_opts "$@"
+        if [ -c /dev/tpmrm0 ]; then
+            echo "tpm2_device: /dev/tpmrm0 (present)"
+        else
+            echo "tpm2_device: absent"
+        fi
+        pcr0=$(read_pcr_sha256 0)
+        pcr4=$(read_pcr_sha256 4)
+        pcr7=$(read_pcr_sha256 7)
+        echo "pcr0_sha256: ${pcr0:-unavailable}"
+        echo "pcr4_sha256: ${pcr4:-unavailable}"
+        echo "pcr7_sha256: ${pcr7:-unavailable}"
+        echo "release_pubkey: ${OPT_PUBKEY:-none}"
+        echo "min_security_version: $(read_policy_min_secver "$OPT_POLICY_FILE")"
+        check_tpm_requirements "$OPT_REQUIRE_TPM"
+        exit 0
+        ;;
+    verify-bundle)
+        parse_bundle_opts "$@"
+        [ -n "$POSITIONAL_BUNDLE" ] || die "usage: hyperos-update verify-bundle [options] <bundle-dir>"
+        verify_bundle_contents "$POSITIONAL_BUNDLE" "$OPT_PUBKEY" "$OPT_REQUIRE_SIG" "$OPT_REQUIRE_TPM" "$OPT_POLICY_FILE" 0
+        echo "hyperos-update: bundle verified ($POSITIONAL_BUNDLE)"
         exit 0
         ;;
     confirm-boot)
@@ -147,13 +450,29 @@ case "$cmd" in
         esp_mnt=$(mktemp -d /run/hyperos/esp.XXXXXX)
         trap 'umount "$esp_mnt" 2>/dev/null || true; rmdir "$esp_mnt" 2>/dev/null || true' EXIT
         mount_esp "$esp_mnt"
-        env_file="$esp_mnt/$STATE_ENV_REL"
-        pending=$(read_env_key "$env_file" pending_slot)
+        pending=$(load_ab_field "$esp_mnt" pending_slot "")
+        va=$(load_ab_field "$esp_mnt" verity_hash_a "")
+        vb=$(load_ab_field "$esp_mnt" verity_hash_b "")
+        oa=$(load_ab_field "$esp_mnt" verity_offset_a "0")
+        ob=$(load_ab_field "$esp_mnt" verity_offset_b "0")
+        sa=$(load_ab_field "$esp_mnt" security_version_a "1")
+        sb=$(load_ab_field "$esp_mnt" security_version_b "0")
+        min_sec=$(load_ab_field "$esp_mnt" min_security_version "1")
+        cur_sec="$sa"
+        [ "$slot" = "b" ] && cur_sec="$sb"
+        if [ "$cur_sec" -gt "$min_sec" ] 2>/dev/null; then
+            min_sec="$cur_sec"
+        fi
+        policy_min=$(read_policy_min_secver "$DEFAULT_POLICY_FILE")
+        if [ "$policy_min" -gt "$min_sec" ] 2>/dev/null; then
+            min_sec="$policy_min"
+        fi
         if [ "$pending" = "$slot" ]; then
-            va=$(read_env_key "$env_file" verity_hash_a)
-            vb=$(read_env_key "$env_file" verity_hash_b)
-            write_ab_env_atomic "$env_file" "$slot" "" "0" "$slot" "$va" "$vb"
-            echo "hyperos-update: confirmed slot '$slot' as active and last-good"
+            write_ab_env_atomic "$esp_mnt" "$slot" "" "0" "$slot" "$va" "$vb" "$oa" "$ob" "$sa" "$sb" "$min_sec"
+            write_policy_file "$DEFAULT_POLICY_FILE" "$min_sec" "$slot" || true
+            echo "hyperos-update: confirmed slot '$slot' as active and last-good (min_security_version=$min_sec)"
+        elif [ -w /var/lib/hyperos ] && [ ! -e "$DEFAULT_POLICY_FILE" ]; then
+            write_policy_file "$DEFAULT_POLICY_FILE" "$min_sec" "$slot" || true
         fi
         exit 0
         ;;
@@ -164,21 +483,32 @@ case "$cmd" in
         esp_mnt=$(mktemp -d /run/hyperos/esp.XXXXXX)
         trap 'umount "$esp_mnt" 2>/dev/null || true; rmdir "$esp_mnt" 2>/dev/null || true' EXIT
         mount_esp "$esp_mnt"
-        env_file="$esp_mnt/$STATE_ENV_REL"
         [ -f "$esp_mnt/boot/slot-${target}/bzImage" ] || die "no rollback kernel present for slot $target"
-        va=$(read_env_key "$env_file" verity_hash_a)
-        vb=$(read_env_key "$env_file" verity_hash_b)
-        write_ab_env_atomic "$env_file" "$target" "$target" "3" "$slot" "$va" "$vb"
+        va=$(load_ab_field "$esp_mnt" verity_hash_a "")
+        vb=$(load_ab_field "$esp_mnt" verity_hash_b "")
+        oa=$(load_ab_field "$esp_mnt" verity_offset_a "0")
+        ob=$(load_ab_field "$esp_mnt" verity_offset_b "0")
+        sa=$(load_ab_field "$esp_mnt" security_version_a "1")
+        sb=$(load_ab_field "$esp_mnt" security_version_b "0")
+        min_sec=$(load_ab_field "$esp_mnt" min_security_version "1")
+        policy_min=$(read_policy_min_secver "$DEFAULT_POLICY_FILE")
+        if [ "$policy_min" -gt "$min_sec" ] 2>/dev/null; then
+            min_sec="$policy_min"
+        fi
+        target_sec="$sa"
+        [ "$target" = "b" ] && target_sec="$sb"
+        if [ "$target_sec" -lt "$min_sec" ] 2>/dev/null; then
+            die "anti-rollback policy blocks rollback to slot '$target' (security_version=$target_sec < min_security_version=$min_sec)"
+        fi
+        write_ab_env_atomic "$esp_mnt" "$target" "$target" "3" "$slot" "$va" "$vb" "$oa" "$ob" "$sa" "$sb" "$min_sec"
         echo "hyperos-update: scheduled rollback to slot '$target' (3 boot attempts)"
         exit 0
         ;;
     apply)
-        [ "$#" -eq 2 ] || die "usage: hyperos-update apply <bundle-dir>"
-        bundle=$2
+        parse_bundle_opts "$@"
+        [ -n "$POSITIONAL_BUNDLE" ] || die "usage: hyperos-update apply [options] <bundle-dir>"
+        bundle="$POSITIONAL_BUNDLE"
         require_persistent_root
-        [ -d "$bundle" ] || die "bundle directory not found: $bundle"
-        manifest="$bundle/update-manifest.json"
-        [ -f "$manifest" ] || die "missing update-manifest.json in bundle"
 
         mkdir -p /run/hyperos
         exec 9>"$LOCK_FILE"
@@ -190,37 +520,33 @@ case "$cmd" in
         target=$(inactive_slot "$active")
         target_partuuid=$(slot_partuuid "$target")
         target_dev=$(blkid -t "PARTUUID=$target_partuuid" -o device 2>/dev/null | head -n 1 || true)
-        [ -n "$target_dev" ] && [ -b "$target_dev" ] || die "inactive root partition ($target_partuuid) not found"
+        if [ -z "$target_dev" ] || [ ! -b "$target_dev" ]; then
+            die "inactive root partition ($target_partuuid) not found"
+        fi
 
-        # Validate manifest fields strictly before opening any partition for writing.
-        arch=$(jq -er '.arch' "$manifest")
-        [ "$arch" = "x86_64" ] || die "unsupported architecture in manifest: $arch"
+        esp_mnt=$(mktemp -d /run/hyperos/esp.XXXXXX)
+        trap 'umount "$esp_mnt" 2>/dev/null || true; rmdir "$esp_mnt" 2>/dev/null || true' EXIT
+        mount_esp "$esp_mnt"
+
+        esp_min_sec=$(load_ab_field "$esp_mnt" min_security_version "1")
+        active_sec=$(load_ab_field "$esp_mnt" "security_version_${active}" "1")
+        if [ "$active_sec" -gt "$esp_min_sec" ] 2>/dev/null; then
+            esp_min_sec="$active_sec"
+        fi
+        verify_bundle_contents "$bundle" "$OPT_PUBKEY" "$OPT_REQUIRE_SIG" "$OPT_REQUIRE_TPM" "$DEFAULT_POLICY_FILE" "$esp_min_sec"
+
+        manifest="$bundle/update-manifest.json"
         root_sha=$(jq -er '.root_image.sha256' "$manifest")
         root_size=$(jq -er '.root_image.size_bytes' "$manifest")
         verity_hash=$(jq -er '.verity.root_hash' "$manifest")
-        kernel_sha=$(jq -er '.kernel.sha256' "$manifest")
-        initrd_sha=$(jq -er '.initramfs.sha256' "$manifest")
-
-        printf '%s' "$root_sha" | grep -Eq '^[0-9a-f]{64}$' || die "invalid root_image sha256"
-        printf '%s' "$verity_hash" | grep -Eq '^[0-9a-f]{64}$' || die "invalid verity root_hash"
-        printf '%s' "$kernel_sha" | grep -Eq '^[0-9a-f]{64}$' || die "invalid kernel sha256"
-        printf '%s' "$initrd_sha" | grep -Eq '^[0-9a-f]{64}$' || die "invalid initramfs sha256"
-
+        verity_offset=$(jq -er '.verity.hash_offset' "$manifest")
+        sec_ver=$(jq -er '.security_version // 1' "$manifest")
         root_img="$bundle/rootfs-verity.img"
         kernel_img="$bundle/bzImage"
         initrd_img="$bundle/initramfs.cpio.zst"
-        [ -f "$root_img" ] && [ -f "$kernel_img" ] && [ -f "$initrd_img" ] \
-            || die "incomplete update bundle (missing rootfs-verity.img, bzImage, or initramfs.cpio.zst)"
 
-        actual_root_size=$(wc -c < "$root_img")
-        [ "$actual_root_size" -eq "$root_size" ] || die "root image size mismatch"
         part_bytes=$(blockdev --getsize64 "$target_dev" 2>/dev/null || echo 0)
         [ "$root_size" -le "$part_bytes" ] || die "root image ($root_size B) exceeds slot $target capacity ($part_bytes B)"
-
-        echo "hyperos-update: verifying bundle digests..."
-        [ "$(sha256sum "$root_img" | awk '{print $1}')" = "$root_sha" ] || die "root image SHA-256 mismatch"
-        [ "$(sha256sum "$kernel_img" | awk '{print $1}')" = "$kernel_sha" ] || die "kernel SHA-256 mismatch"
-        [ "$(sha256sum "$initrd_img" | awk '{print $1}')" = "$initrd_sha" ] || die "initramfs SHA-256 mismatch"
 
         echo "hyperos-update: writing inactive slot '$target' ($target_dev)..."
         dd if="$root_img" of="$target_dev" bs=4M conv=fsync status=none
@@ -229,10 +555,6 @@ case "$cmd" in
         echo "hyperos-update: reading back slot '$target' to verify integrity..."
         readback_sha=$(head -c "$root_size" "$target_dev" | sha256sum | awk '{print $1}')
         [ "$readback_sha" = "$root_sha" ] || die "read-back verification failed on $target_dev"
-
-        esp_mnt=$(mktemp -d /run/hyperos/esp.XXXXXX)
-        trap 'umount "$esp_mnt" 2>/dev/null || true; rmdir "$esp_mnt" 2>/dev/null || true' EXIT
-        mount_esp "$esp_mnt"
 
         slot_esp_dir="$esp_mnt/boot/slot-${target}"
         mkdir -p "$slot_esp_dir"
@@ -243,16 +565,23 @@ case "$cmd" in
         mv -f "$slot_esp_dir/initramfs.cpio.zst.tmp" "$slot_esp_dir/initramfs.cpio.zst"
         sync
 
-        env_file="$esp_mnt/$STATE_ENV_REL"
-        va=$(read_env_key "$env_file" verity_hash_a)
-        vb=$(read_env_key "$env_file" verity_hash_b)
+        va=$(load_ab_field "$esp_mnt" verity_hash_a "")
+        vb=$(load_ab_field "$esp_mnt" verity_hash_b "")
+        oa=$(load_ab_field "$esp_mnt" verity_offset_a "0")
+        ob=$(load_ab_field "$esp_mnt" verity_offset_b "0")
+        sa=$(load_ab_field "$esp_mnt" security_version_a "1")
+        sb=$(load_ab_field "$esp_mnt" security_version_b "0")
         if [ "$target" = "a" ]; then
             va=$verity_hash
+            oa=$verity_offset
+            sa=$sec_ver
         else
             vb=$verity_hash
+            ob=$verity_offset
+            sb=$sec_ver
         fi
-        write_ab_env_atomic "$env_file" "$active" "$target" "3" "$active" "$va" "$vb"
-        echo "hyperos-update: slot '$target' staged and activated for next boot (3 attempts; fallback='$active')."
+        write_ab_env_atomic "$esp_mnt" "$active" "$target" "3" "$active" "$va" "$vb" "$oa" "$ob" "$sa" "$sb" "$esp_min_sec"
+        echo "hyperos-update: slot '$target' staged and activated for next boot (3 attempts; fallback='$active', security_version=$sec_ver)."
         exit 0
         ;;
     *)

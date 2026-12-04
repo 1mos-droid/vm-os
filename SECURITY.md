@@ -54,7 +54,7 @@ Vulnerabilities that violate HyperOS's documented security invariants in [`ARCHI
 - **Btrfs CoW Storage & Ephemeral Lifecycle (`/var/lib/hyperos`):** Path or symlink traversal outside base-image/instance directories, `manifest.json` SHA-256 verification bypasses, cross-VM disk sharing, or failure to purge ephemeral CoW overlays and runtime artifacts on VM shutdown/crash.
 - **Network Sandboxing:** Packet leakage out of `isolated` VMs, unauthorized outbound internet access from `host-only` VMs, or `nftables`/bridge isolation bypasses.
 - **Desktop Shell & UI Trust Indicators (`desktop-shell/`, `vm-control-ui/`):** Spoofing VM origin borders/badges across surfaces, unauthorized cross-VM input/clipboard access, or unconfirmed destructive `stop_vm` actions.
-- **Boot & Build Supply Chain:** Integrity flaws in hybrid UEFI/BIOS boot staging, `dm-verity` A/B verification, initramfs early-boot mounting, or pinned Buildroot/kernel digest verification.
+- **Boot & Build Supply Chain:** Integrity flaws in hybrid UEFI/BIOS boot staging, `dm-verity` A/B verification, 1024-byte `grubenv` fallback logic, `hyperos-update` Ed25519 bundle/catalog signature checks or monotonic `min_security_version` anti-rollback enforcement, initramfs early-boot mounting, or pinned Buildroot/kernel digest verification.
 
 ### Out of Scope
 
@@ -62,7 +62,7 @@ Vulnerabilities that violate HyperOS's documented security invariants in [`ARCHI
 - Local denial-of-service attacks that already require `root` (`UID 0`) privileges on the host.
 - Upstream vulnerabilities in third-party guest OS packages (Alpine, Debian, etc.) unrelated to HyperOS configuration or `guest-images/` build scripts.
 - Theoretical attacks without a demonstrated security boundary violation.
-- Unconfigured site-local UEFI Secure Boot PK/KEK/db key enrollment or optional TPM PCR sealing prior to hardware deployment (see [`kernel-buildroot/VERIFIED_BOOT.md`](kernel-buildroot/VERIFIED_BOOT.md)). Bypasses of shipped `dm-verity` root verification, per-VM unprivileged `crosvm` (`61000`–`61254`), or `HYP001`–`HYP004` monitors remain strictly in scope.
+- Unconfigured site-local UEFI Secure Boot PK/KEK/db key enrollment or hardware TPM 2.0 NV index counter provisioning prior to bare-metal deployment (see [`kernel-buildroot/VERIFIED_BOOT.md`](kernel-buildroot/VERIFIED_BOOT.md)). Bypasses of shipped `dm-verity` root verification, Ed25519 update/catalog signature checks, `min_security_version` rollback protection, per-VM unprivileged `crosvm` (`61000`–`61254`), or `HYP001`–`HYP004` monitors remain strictly in scope.
 
 ---
 

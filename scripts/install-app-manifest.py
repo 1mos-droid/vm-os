@@ -200,6 +200,37 @@ def install_app(app_dir: Path, apps_dir: Path, force: bool = False) -> str:
         raise
 
 
+def verify_app_against_catalog(
+    app_dir: Path,
+    doc: dict,
+    catalog_path: Path,
+    pubkey_path: Path | None,
+    allow_unsigned: bool = False,
+) -> None:
+    import importlib.util
+
+    catalog_script = Path(__file__).resolve().with_name("release-catalog.py")
+    spec = importlib.util.spec_from_file_location("release_catalog", catalog_script)
+    rc = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(rc)
+
+    catalog = rc.verify_signed_catalog(catalog_path, pubkey_path, allow_unsigned=allow_unsigned)
+    entry = rc.find_app_entry(catalog, doc["app_id"])
+    if entry is None:
+        raise ValueError(f"app {doc['app_id']!r} not listed in release catalog")
+    manifest_sha = hashlib.sha256((app_dir / "app-manifest.json").read_bytes()).hexdigest()
+    if entry["manifest_sha256"] != manifest_sha:
+        raise ValueError(
+            f"app-manifest.json sha256 {manifest_sha} does not match signed catalog {entry['manifest_sha256']}"
+        )
+    if entry["base_image_id"] != doc["base_image_id"]:
+        raise ValueError(
+            f"base_image_id {doc['base_image_id']!r} does not match catalog {entry['base_image_id']!r}"
+        )
+    if entry["base_image_rootfs_sha256"] != doc["base_image_rootfs_sha256"]:
+        raise ValueError("base_image_rootfs_sha256 does not match signed catalog")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Validate and install a HyperOS app-manifest.json bundle")
     parser.add_argument("app_dir", type=Path, help="Source app directory containing app-manifest.json")
@@ -209,11 +240,15 @@ def main() -> int:
         default=Path("/var/lib/hyperos/apps"),
         help="Destination apps directory (default: /var/lib/hyperos/apps)",
     )
+    parser.add_argument("--catalog", type=Path, default=None, help="Signed release-catalog.json to authenticate bundle")
+    parser.add_argument("--pubkey", type=Path, default=None, help="Ed25519 public key PEM (required with --catalog)")
     parser.add_argument("--force", action="store_true", help="Overwrite existing installed app bundle")
     parser.add_argument("--dry-run", action="store_true", help="Validate bundle only without writing")
     args = parser.parse_args()
 
     doc, icon_path = validate_app_dir(args.app_dir)
+    if args.catalog is not None:
+        verify_app_against_catalog(args.app_dir, doc, args.catalog, args.pubkey)
     if args.dry_run:
         print(
             f"VALID app-manifest: {doc['app_id']} v{doc['version']} "
@@ -228,4 +263,8 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except (OSError, ValueError) as exc:
+        print(f"FAIL: {exc}", file=sys.stderr)
+        sys.exit(1)
