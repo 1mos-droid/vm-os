@@ -1,23 +1,193 @@
 #!/bin/sh
-# Create and start an isolated VM through the daemon's existing RPC boundary.
+# HyperOS standalone VM & host CLI speaking the ARCHITECTURE.md JSON-RPC 2.0 contract.
+#
+# Backwards-compatible shortcut:
+#   hyperos-vm <imported-image-id>       Create and start an isolated VM (used by boot-vm)
+#
+# Full standalone subcommands:
+#   hyperos-vm list
+#   hyperos-vm create --name <N> --image <ID> [--vcpus 1] [--ram 512] [--net isolated|nat|host-only] [--disposable]
+#   hyperos-vm start|stop|pause <vm_id>
+#   hyperos-vm balloon <vm_id> <ram_mib>
+#   hyperos-vm net <vm_id> <isolated|nat|host-only>
+#   hyperos-vm snapshot|snapshots <vm_id>
+#   hyperos-vm restore|delete-snapshot <vm_id> <snapshot_id>
+#   hyperos-vm capture-start|capture-stop|captures <vm_id>
+#   hyperos-vm capture-delete <vm_id> <capture_id>
+#   hyperos-vm telemetry <vm_id>
+#   hyperos-vm assurance
+#   hyperos-vm status
 set -eu
-if [ "$#" -ne 1 ]; then
-    echo 'usage: hyperos-vm <imported-image-id>' >&2
-    exit 2
-fi
-image=$1
-printf '%s' "$image" | jq -eRs 'test("^[A-Za-z0-9_-]{1,64}$")' >/dev/null
+
+SOCK=${HYPEROS_VMM_SOCK:-/run/hyperos/vmm.sock}
+
+usage() {
+    cat <<'EOF'
+Usage:
+  hyperos-vm <imported-image-id>             Create & start an isolated VM (shortcut)
+  hyperos-vm list                            List all VMs
+  hyperos-vm create --name <N> --image <ID> [--vcpus 1] [--ram 512] [--net isolated|nat|host-only] [--disposable]
+  hyperos-vm start <vm_id>                   Start or resume a VM
+  hyperos-vm stop <vm_id>                    Hard power-off a VM (unsaved guest data may be lost)
+  hyperos-vm pause <vm_id>                   Suspend a running VM
+  hyperos-vm balloon <vm_id> <ram_mib>       Adjust virtio-balloon target RAM
+  hyperos-vm net <vm_id> <mode>              Set network mode (isolated | nat | host-only) while stopped
+  hyperos-vm snapshot <vm_id>                Take a cold Btrfs snapshot while stopped
+  hyperos-vm snapshots <vm_id>               List snapshots for a VM
+  hyperos-vm restore <vm_id> <snapshot_id>   Restore a stopped VM to a snapshot
+  hyperos-vm delete-snapshot <vm_id> <id>    Delete a snapshot
+  hyperos-vm capture-start <vm_id>           Start packet capture (.pcap) on a running networked VM
+  hyperos-vm capture-stop <vm_id>            Stop active packet capture
+  hyperos-vm captures <vm_id>                List captures for a VM
+  hyperos-vm capture-delete <vm_id> <id>     Delete a stopped capture
+  hyperos-vm telemetry <vm_id>               Export read-only JSONL telemetry for a VM
+  hyperos-vm assurance                       Show FRET/Ogma runtime assurance monitor status
+  hyperos-vm status                          Show host RAM, ZRAM, KSM, boot mode, uplink, and VMs
+EOF
+}
+
 rpc() {
-    request=$1
-    response=$(printf '%s\n' "$request" | socat -t 1 -T 30 - UNIX-CONNECT:/run/hyperos/vmm.sock)
-    if ! printf '%s\n' "$response" | jq -e 'select(.jsonrpc == "2.0" and .id == "boot-1" and has("result") and (has("error") | not)) | .result'; then
+    req_id=$1
+    request=$2
+    response=$(printf '%s\n' "$request" | socat -t 1 -T 30 - "UNIX-CONNECT:${SOCK}")
+    if ! printf '%s\n' "$response" | jq -e --arg id "$req_id" 'select(.jsonrpc == "2.0" and .id == $id and has("result") and (has("error") | not)) | .result'; then
         printf 'VM request failed: %s\n' "$response" >&2
         return 1
     fi
 }
-request=$(jq -cn --arg image "$image" '{jsonrpc:"2.0",id:"boot-1",method:"create_vm",params:{name:$image,base_image_id:$image,vcpu_count:1,ram_mib:512,network_mode:"isolated",disposable:false}}')
-vm=$(rpc "$request")
-id=$(printf '%s\n' "$vm" | jq -er '.vm_id')
-echo "Created VM $id" >&2
-request=$(jq -cn --arg id "$id" '{jsonrpc:"2.0",id:"boot-1",method:"start_vm",params:{vm_id:$id}}')
-rpc "$request"
+
+validate_id() {
+    printf '%s' "$1" | jq -eRs 'test("^[A-Za-z0-9_-]{1,64}$")' >/dev/null \
+        || { echo "invalid identifier: $1" >&2; exit 2; }
+}
+
+validate_uuid() {
+    printf '%s' "$1" | jq -eRs 'test("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")' >/dev/null \
+        || { echo "invalid UUID: $1" >&2; exit 2; }
+}
+
+if [ "$#" -lt 1 ]; then
+    usage >&2
+    exit 2
+fi
+
+cmd=$1
+shift
+
+case "$cmd" in
+    -h|--help)
+        usage
+        exit 0
+        ;;
+    list)
+        rpc "cli-list" '{"jsonrpc":"2.0","id":"cli-list","method":"list_vms","params":{}}'
+        ;;
+    assurance)
+        rpc "cli-assure" '{"jsonrpc":"2.0","id":"cli-assure","method":"assurance_status","params":{}}'
+        ;;
+    status)
+        echo "=== HyperOS Host Status ==="
+        echo "boot_mode: $(cat /etc/hyperos-boot-mode 2>/dev/null || echo unknown)"
+        echo "slot:      $(cat /etc/hyperos-slot 2>/dev/null || echo single)"
+        echo "ksm_run:   $(cat /sys/kernel/mm/ksm/run 2>/dev/null || echo unknown)"
+        awk '/^MemTotal:/ {t=$2} /^MemAvailable:/ {a=$2} END {printf "ram_used:  %d MiB / %d MiB\n", (t-a)/1024, t/1024}' /proc/meminfo 2>/dev/null || true
+        if [ -r /sys/block/zram0/mm_stat ]; then
+            awk '{printf "zram:      orig=%d MiB comp=%d MiB\n", $1/1048576, $2/1048576}' /sys/block/zram0/mm_stat
+        fi
+        if [ -S "$SOCK" ]; then
+            echo "--- Assurance ---"
+            rpc "cli-assure" '{"jsonrpc":"2.0","id":"cli-assure","method":"assurance_status","params":{}}' || true
+            echo "--- VMs ---"
+            rpc "cli-list" '{"jsonrpc":"2.0","id":"cli-list","method":"list_vms","params":{}}' || true
+        else
+            echo "vmm-daemon: socket $SOCK unavailable"
+        fi
+        ;;
+    create)
+        name=""
+        image=""
+        vcpus=1
+        ram=512
+        net="isolated"
+        disposable="false"
+        while [ "$#" -gt 0 ]; do
+            case "$1" in
+                --name)       name=$2; shift 2 ;;
+                --image)      image=$2; shift 2 ;;
+                --vcpus)      vcpus=$2; shift 2 ;;
+                --ram)        ram=$2; shift 2 ;;
+                --net)        net=$2; shift 2 ;;
+                --disposable) disposable="true"; shift ;;
+                *) echo "unknown create option: $1" >&2; exit 2 ;;
+            esac
+        done
+        [ -n "$name" ] && [ -n "$image" ] || { echo "create requires --name and --image" >&2; exit 2; }
+        validate_id "$image"
+        req=$(jq -cn \
+            --arg name "$name" \
+            --arg image "$image" \
+            --argjson vcpus "$vcpus" \
+            --argjson ram "$ram" \
+            --arg net "$net" \
+            --argjson disp "$disposable" \
+            '{jsonrpc:"2.0",id:"cli-create",method:"create_vm",params:{name:$name,base_image_id:$image,vcpu_count:$vcpus,ram_mib:$ram,network_mode:$net,disposable:$disp}}')
+        rpc "cli-create" "$req"
+        ;;
+    start|stop|pause|snapshot|snapshots|capture-start|capture-stop|captures|telemetry)
+        [ "$#" -eq 1 ] || { echo "usage: hyperos-vm $cmd <vm_id>" >&2; exit 2; }
+        validate_uuid "$1"
+        case "$cmd" in
+            start)         method="start_vm" ;;
+            stop)          method="stop_vm" ;;
+            pause)         method="pause_vm" ;;
+            snapshot)      method="snapshot_vm" ;;
+            snapshots)     method="list_snapshots" ;;
+            capture-start) method="start_capture" ;;
+            capture-stop)  method="stop_capture" ;;
+            captures)      method="list_captures" ;;
+            telemetry)     method="export_telemetry" ;;
+        esac
+        req=$(jq -cn --arg m "$method" --arg id "$1" '{jsonrpc:"2.0",id:"cli-1",method:$m,params:{vm_id:$id}}')
+        rpc "cli-1" "$req"
+        ;;
+    balloon)
+        [ "$#" -eq 2 ] || { echo "usage: hyperos-vm balloon <vm_id> <ram_mib>" >&2; exit 2; }
+        validate_uuid "$1"
+        req=$(jq -cn --arg id "$1" --argjson ram "$2" '{jsonrpc:"2.0",id:"cli-bal",method:"set_balloon_ram",params:{vm_id:$id,ram_mib:$ram}}')
+        rpc "cli-bal" "$req"
+        ;;
+    net)
+        [ "$#" -eq 2 ] || { echo "usage: hyperos-vm net <vm_id> <isolated|nat|host-only>" >&2; exit 2; }
+        validate_uuid "$1"
+        req=$(jq -cn --arg id "$1" --arg mode "$2" '{jsonrpc:"2.0",id:"cli-net",method:"set_network_mode",params:{vm_id:$id,network_mode:$mode}}')
+        rpc "cli-net" "$req"
+        ;;
+    restore|delete-snapshot)
+        [ "$#" -eq 2 ] || { echo "usage: hyperos-vm $cmd <vm_id> <snapshot_id>" >&2; exit 2; }
+        validate_uuid "$1"
+        validate_uuid "$2"
+        method="restore_snapshot"
+        [ "$cmd" = "delete-snapshot" ] && method="delete_snapshot"
+        req=$(jq -cn --arg m "$method" --arg vm "$1" --arg snap "$2" '{jsonrpc:"2.0",id:"cli-snap",method:$m,params:{vm_id:$vm,snapshot_id:$snap}}')
+        rpc "cli-snap" "$req"
+        ;;
+    capture-delete)
+        [ "$#" -eq 2 ] || { echo "usage: hyperos-vm capture-delete <vm_id> <capture_id>" >&2; exit 2; }
+        validate_uuid "$1"
+        validate_uuid "$2"
+        req=$(jq -cn --arg vm "$1" --arg cap "$2" '{jsonrpc:"2.0",id:"cli-cap",method:"delete_capture",params:{vm_id:$vm,capture_id:$cap}}')
+        rpc "cli-cap" "$req"
+        ;;
+    *)
+        # Backwards-compatible single-argument shortcut: hyperos-vm <imported-image-id>
+        [ "$#" -eq 0 ] || { usage >&2; exit 2; }
+        image=$cmd
+        validate_id "$image"
+        request=$(jq -cn --arg image "$image" '{jsonrpc:"2.0",id:"boot-1",method:"create_vm",params:{name:$image,base_image_id:$image,vcpu_count:1,ram_mib:512,network_mode:"isolated",disposable:false}}')
+        vm=$(rpc "boot-1" "$request")
+        id=$(printf '%s\n' "$vm" | jq -er '.vm_id')
+        echo "Created VM $id" >&2
+        request=$(jq -cn --arg id "$id" '{jsonrpc:"2.0",id:"boot-1",method:"start_vm",params:{vm_id:$id}}')
+        rpc "boot-1" "$request"
+        ;;
+esac

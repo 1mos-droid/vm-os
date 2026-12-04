@@ -1,0 +1,60 @@
+#!/bin/sh
+# HyperOS host uplink & default-drop firewall service.
+# Brings up loopback, enforces a strict default-drop host input firewall so no
+# unsolicited inbound connections reach the host, and acquires a DHCP lease on
+# the first wired Ethernet NIC unless booted with hyperos.offline=1.
+set -eu
+export PATH=/sbin:/bin:/usr/sbin:/usr/bin
+
+ip link set dev lo up 2>/dev/null || true
+
+# Enforce default-drop inbound host firewall; outbound and replies remain allowed.
+if command -v nft >/dev/null 2>&1; then
+    nft -f - <<'NFT' || true
+table inet hyperos_host
+delete table inet hyperos_host
+table inet hyperos_host {
+    chain input {
+        type filter hook input priority 0; policy drop;
+        iifname "lo" accept
+        ct state established,related accept
+        iifname "hvmbr*" accept
+        icmp type echo-reply accept
+    }
+    chain output {
+        type filter hook output priority 0; policy accept;
+    }
+}
+NFT
+fi
+
+touch /run/hyperos/ready/network
+
+if [ -f /run/hyperos/offline ]; then
+    exec sleep 2147483647
+fi
+
+# Pick the first physical/virtual wired uplink NIC (skip loopback and VM interfaces).
+find_uplink() {
+    for path in /sys/class/net/*; do
+        [ -d "$path" ] || continue
+        iface=$(basename "$path")
+        case "$iface" in
+            lo|hvmtap*|hvmbr*|sit*|tun*|tap*) continue ;;
+        esac
+        if [ -r "$path/type" ] && [ "$(cat "$path/type")" = "1" ]; then
+            printf '%s\n' "$iface"
+            return 0
+        fi
+    done
+    return 1
+}
+
+uplink=$(find_uplink || true)
+if [ -z "$uplink" ] || ! command -v udhcpc >/dev/null 2>&1; then
+    exec sleep 2147483647
+fi
+
+ip link set dev "$uplink" up 2>/dev/null || true
+printf '%s\n' "$uplink" > /run/hyperos/uplink-iface
+exec udhcpc -f -q -i "$uplink" -s /usr/share/udhcpc/default.script

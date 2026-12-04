@@ -124,6 +124,7 @@ for symbol in ('BR2_x86_64', 'BR2_x86_corei7', 'BR2_CCACHE',
 for symbol in ('KVM', 'KVM_INTEL', 'KVM_AMD', 'ZRAM', 'ZRAM_BACKEND_ZSTD', 'KSM',
                'VIRTIO_PCI', 'VIRTIO_BLK', 'VIRTIO_NET', 'VIRTIO_BALLOON',
                'VIRTIO_CONSOLE', 'VSOCKETS', 'VIRTIO_VSOCKETS', 'BTRFS_FS',
+               'ETHERNET', 'E1000', 'E1000E', 'R8169', 'DM_VERITY', 'CRYPTO_SHA256',
                'EFI', 'EFI_STUB', 'EFI_PARTITION', 'MSDOS_PARTITION',
                'BLK_DEV_INITRD', 'RD_ZSTD', 'VFAT_FS',
                'USB_SUPPORT', 'USB_XHCI_HCD', 'USB_STORAGE', 'USB_UAS',
@@ -140,7 +141,8 @@ for symbol in ('BLK_DEV_FD', 'PARPORT', 'SOUND', 'MODULES', 'NFS_FS', 'CIFS', 'X
     require(kernel.get('CONFIG_' + symbol) == 'n', f'{symbol} must be disabled')
 
 for symbol in ('CONFIG_FEATURE_MOUNT_LABEL', 'CONFIG_FEATURE_SWAPON_PRI',
-               'CONFIG_SWITCH_ROOT', 'CONFIG_MOUNTPOINT', 'CONFIG_GETTY'):
+               'CONFIG_SWITCH_ROOT', 'CONFIG_MOUNTPOINT', 'CONFIG_GETTY',
+               'CONFIG_UDHCPC'):
     require(busybox.get(symbol) == 'y', f'BusyBox {symbol} must be enabled')
 
 for value in br.values():
@@ -149,23 +151,35 @@ for value in br.values():
 
 for required_script in ('initramfs/init', 'initramfs/build-initramfs.sh',
                         'board/post-build.sh', 'board/post-image.sh',
-                        'rootfs-overlay/etc/sv/getty-tty1/run'):
+                        'rootfs-overlay/etc/sv/getty-tty1/run',
+                        'rootfs-overlay/etc/sv/network/run',
+                        'rootfs-overlay/etc/sv/boot-health/run',
+                        'rootfs-overlay/usr/share/udhcpc/default.script',
+                        'rootfs-overlay/usr/bin/hyperos-net',
+                        'rootfs-overlay/usr/sbin/hyperos-update'):
     p = ext / required_script
     require(p.is_file(), f'missing required script {required_script}')
     require(os.access(p, os.X_OK), f'{p} must be executable')
 
 for runit_ref in ('rootfs-overlay/etc/runit/1', 'board/post-build.sh'):
-    require('getty-tty1' in (ext / runit_ref).read_text(),
-            f'{runit_ref} must include getty-tty1 service')
+    text = (ext / runit_ref).read_text()
+    for svc in ('getty-tty1', 'network', 'boot-health'):
+        require(svc in text, f'{runit_ref} must include {svc} service')
 
 for path in ext.rglob('*'):
-    if path.is_file() and (path.suffix == '.sh' or path.name in ('init', 'run', '1', '2', '3')):
+    if path.is_file() and (path.suffix == '.sh' or path.name in ('init', 'run', '1', '2', '3', 'default.script', 'hyperos-net', 'hyperos-update')):
         require(os.access(path, os.X_OK), f'{path} must be executable')
         subprocess.run(['sh', '-n', str(path)], check=True)
 for script in ('scripts/validate-configs.sh', 'scripts/test-v1-release.sh'):
     sp = root / script
     require(sp.is_file() and os.access(sp, os.X_OK), f'{sp} must exist and be executable')
     subprocess.run(['sh', '-n', str(sp)], check=True)
+for bash_script in ('scripts/build-verity-ab.sh', 'scripts/install-hyperos.sh',
+                    'guest-images/build-alpine-guest.sh', 'guest-images/build-debian-slim-guest.sh',
+                    'guest-images/build-science-lab-guest.sh', 'guest-images/build-analysis-guest.sh'):
+    sp = root / bash_script
+    require(sp.is_file() and os.access(sp, os.X_OK), f'{sp} must exist and be executable')
+    subprocess.run(['bash', '-n', str(sp)], check=True)
 
 require('echo 0 > /sys/kernel/mm/ksm/run' in
         (ext / 'rootfs-overlay/etc/sv/ksm/run').read_text(), 'KSM must default off')
@@ -189,15 +203,16 @@ require(genimage_cfg.rfind('partition data') > genimage_cfg.rfind('partition roo
         'partition data must be placed last in genimage.cfg for first-boot auto-expansion')
 
 grub_cfg = (ext / 'rootfs-overlay/boot/grub/grub.cfg').read_text()
-for needle in ('Persistent Mode', 'Stateless RAM-Only Mode',
-               'hyperos.mode=persistent', 'hyperos.mode=stateless',
+for needle in ('Persistent Mode', 'Stateless RAM-Only Mode', 'Air-Gapped Offline Mode',
+               'hyperos.mode=persistent', 'hyperos.mode=stateless', 'hyperos.offline=1',
                '/boot/bzImage', '/boot/initramfs.cpio.zst', 'HYPEROS_EFI'):
     require(needle in grub_cfg, f'grub.cfg missing required entry: {needle}')
 
 initramfs_init = (ext / 'initramfs/init').read_text()
 for needle in ('btrfs filesystem resize max', 'compress=zstd:3,noatime,commit=120',
                'OVERLAY_SIZE="128M"', 'mount -t overlay', 'mount -t erofs',
-               'HYPEROS_DATA', 'zram-control/hot_add', 'switch_root'):
+               'HYPEROS_DATA', 'zram-control/hot_add', 'switch_root',
+               'hyperos.verity_root_hash', 'fail_closed'):
     require(needle in initramfs_init, f'initramfs/init missing required logic: {needle}')
 
 post_image = (ext / 'board/post-image.sh').read_text()
@@ -206,13 +221,14 @@ for needle in ('build-initramfs.sh', 'BOOTX64.EFI', '-L HYPEROS_DATA', '2048', '
 
 arch = (root / 'ARCHITECTURE.md').read_text()
 for method in ('create_vm', 'start_vm', 'stop_vm', 'pause_vm', 'snapshot_vm',
-               'set_balloon_ram', 'set_network_mode', 'list_vms'):
+               'set_balloon_ram', 'set_network_mode', 'list_vms',
+               'assurance_status', 'export_telemetry'):
     require(f'`{method}`' in arch, f'missing RPC method {method}')
 for frame in re.findall(r'```json\n(.*?)\n```', arch, re.S):
     for line in frame.splitlines():
         json.loads(line)
 require('/run/hyperos/vmm.sock' in arch, 'socket contract missing')
-for directory in ('vmm-daemon', 'vm-control-ui', 'guest-images', '.github/workflows'):
+for directory in ('vmm-daemon', 'vm-control-ui', 'desktop-shell', 'guest-images', '.github/workflows'):
     require((root / directory).is_dir(), f'missing directory {directory}')
 
 args = sys.argv[2:]

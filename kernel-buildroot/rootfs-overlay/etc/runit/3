@@ -1,7 +1,12 @@
 #!/bin/sh
 export PATH=/sbin:/bin:/usr/sbin:/usr/bin
+for svc in desktop-shell seatd udev boot-vm boot-health; do
+    if [ -e "/run/service/$svc" ]; then
+        sv -w 5 force-stop "/run/service/$svc" || true
+    fi
+done
 sv -w 15 force-stop /run/service/vmm-daemon || true
-sv -w 5 force-stop /run/service/getty-tty1 /run/service/zram /run/service/ksm /run/service/storage || true
+sv -w 5 force-stop /run/service/network /run/service/getty-tty1 /run/service/zram /run/service/ksm /run/service/storage || true
 swapoff /dev/zram0 || true
 sync
 umount /var/lib/hyperos || true

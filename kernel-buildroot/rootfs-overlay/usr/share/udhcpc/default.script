@@ -1,0 +1,40 @@
+#!/bin/sh
+# Minimal BusyBox udhcpc callback script for HyperOS wired uplink.
+set -eu
+export PATH=/sbin:/bin:/usr/sbin:/usr/bin
+
+action=${1:-}
+[ -n "${interface:-}" ] || exit 0
+
+case "$action" in
+    deconfig)
+        ip addr flush dev "$interface" 2>/dev/null || true
+        ip link set dev "$interface" up 2>/dev/null || true
+        ;;
+    bound|renew)
+        ip addr flush dev "$interface" 2>/dev/null || true
+        prefix=${mask:-24}
+        if [ -n "${subnet:-}" ]; then
+            ip addr add "${ip}/${prefix}" dev "$interface" 2>/dev/null \
+                || ip addr add "${ip}/${subnet}" dev "$interface" 2>/dev/null || true
+        else
+            ip addr add "${ip}/${prefix}" dev "$interface" 2>/dev/null || true
+        fi
+        if [ -n "${router:-}" ]; then
+            ip route del default dev "$interface" 2>/dev/null || true
+            for gw in $router; do
+                ip route replace default via "$gw" dev "$interface" 2>/dev/null || true
+                break
+            done
+        fi
+        if [ -n "${dns:-}" ]; then
+            tmp=/run/hyperos/resolv.conf.tmp
+            : > "$tmp"
+            for ns in $dns; do
+                printf 'nameserver %s\n' "$ns" >> "$tmp"
+            done
+            mv "$tmp" /etc/resolv.conf 2>/dev/null || true
+        fi
+        ;;
+esac
+exit 0

@@ -1,0 +1,262 @@
+#!/bin/sh
+# HyperOS verified A/B system updater (VERIFIED_BOOT.md / B5).
+#
+# Enforces all VERIFIED_BOOT.md safety invariants:
+#   - Must run as root with an exclusive lock (no concurrent updates).
+#   - Rejects Stateless RAM-Only mode.
+#   - Never trusts a user-supplied block device path or overwrites the active slot.
+#   - Verifies bundle manifest SHA-256 digests and sizes before opening any partition.
+#   - Writes and fsyncs the inactive root slot, reads it back to verify its digest,
+#     atomically installs the matching kernel/UKI on the ESP, and only then updates
+#     GRUB pending_slot + tries_left=3.
+set -eu
+export PATH=/sbin:/bin:/usr/sbin:/usr/bin
+
+SLOT_A_PARTUUID="48595045-0000-4000-8000-000000000002"
+SLOT_B_PARTUUID="48595045-0000-4000-8000-000000000004"
+ESP_LABEL="HYPEROS_EFI"
+LOCK_FILE="/run/hyperos/update.lock"
+STATE_ENV_REL="EFI/BOOT/hyperos-ab.env"
+
+usage() {
+    cat <<'EOF'
+Usage: hyperos-update <command> [args]
+
+Commands:
+  status                    Show current A/B slot, boot mode, and pending update state
+  apply <bundle-dir>        Verify and install an A/B update bundle into the inactive slot
+  confirm-boot              Mark the currently booted pending slot as healthy/active
+  rollback                  Switch pending boot back to the last-known-good slot
+EOF
+}
+
+die() {
+    echo "hyperos-update: ERROR: $*" >&2
+    exit 1
+}
+
+read_cmdline_val() {
+    key=$1
+    for p in $(cat /proc/cmdline 2>/dev/null || true); do
+        case "$p" in
+            "${key}="*)
+                printf '%s\n' "${p#"${key}="}"
+                return 0
+                ;;
+        esac
+    done
+    return 1
+}
+
+current_slot() {
+    if slot=$(read_cmdline_val hyperos.slot); then
+        case "$slot" in
+            a|b) printf '%s\n' "$slot"; return 0 ;;
+        esac
+    fi
+    if [ -r /etc/hyperos-slot ]; then
+        slot=$(cat /etc/hyperos-slot)
+        case "$slot" in
+            a|b) printf '%s\n' "$slot"; return 0 ;;
+        esac
+    fi
+    return 1
+}
+
+inactive_slot() {
+    case "$1" in
+        a) echo "b" ;;
+        b) echo "a" ;;
+        *) die "invalid slot: $1" ;;
+    esac
+}
+
+slot_partuuid() {
+    case "$1" in
+        a) echo "$SLOT_A_PARTUUID" ;;
+        b) echo "$SLOT_B_PARTUUID" ;;
+        *) die "invalid slot: $1" ;;
+    esac
+}
+
+mount_esp() {
+    esp_mnt=$1
+    esp_dev=$(blkid -t "LABEL=$ESP_LABEL" -o device 2>/dev/null | head -n 1 || true)
+    [ -n "$esp_dev" ] && [ -b "$esp_dev" ] || die "ESP (LABEL=$ESP_LABEL) not found"
+    mkdir -p "$esp_mnt"
+    mount -t vfat -o rw,sync "$esp_dev" "$esp_mnt" || die "failed to mount ESP $esp_dev"
+}
+
+read_env_key() {
+    file=$1
+    key=$2
+    [ -r "$file" ] || return 0
+    sed -n "s/^${key}=//p" "$file" | head -n 1
+}
+
+write_ab_env_atomic() {
+    env_file=$1
+    active=$2
+    pending=$3
+    tries=$4
+    last_good=$5
+    verity_a=$6
+    verity_b=$7
+    tmp="${env_file}.tmp.$$"
+    cat > "$tmp" <<EOF
+active_slot=${active}
+pending_slot=${pending}
+tries_left=${tries}
+last_good_slot=${last_good}
+verity_hash_a=${verity_a}
+verity_hash_b=${verity_b}
+EOF
+    sync "$tmp" 2>/dev/null || sync
+    mv -f "$tmp" "$env_file"
+    sync
+}
+
+require_persistent_root() {
+    [ "$(id -u)" -eq 0 ] || die "must run as root"
+    mode=$(cat /etc/hyperos-boot-mode 2>/dev/null || echo "persistent")
+    [ "$mode" != "stateless" ] || die "updates are forbidden in Stateless RAM-Only mode"
+}
+
+cmd=${1:-status}
+case "$cmd" in
+    -h|--help)
+        usage
+        exit 0
+        ;;
+    status)
+        mode=$(cat /etc/hyperos-boot-mode 2>/dev/null || echo "unknown")
+        slot=$(current_slot || echo "single-slot")
+        echo "boot_mode: $mode"
+        echo "running_slot: $slot"
+        if grep -q 'hyperos.verity_root_hash=' /proc/cmdline 2>/dev/null; then
+            echo "dm_verity: active"
+        else
+            echo "dm_verity: inactive"
+        fi
+        exit 0
+        ;;
+    confirm-boot)
+        require_persistent_root
+        slot=$(current_slot || true)
+        [ -n "$slot" ] || exit 0
+        esp_mnt=$(mktemp -d /run/hyperos/esp.XXXXXX)
+        trap 'umount "$esp_mnt" 2>/dev/null || true; rmdir "$esp_mnt" 2>/dev/null || true' EXIT
+        mount_esp "$esp_mnt"
+        env_file="$esp_mnt/$STATE_ENV_REL"
+        pending=$(read_env_key "$env_file" pending_slot)
+        if [ "$pending" = "$slot" ]; then
+            va=$(read_env_key "$env_file" verity_hash_a)
+            vb=$(read_env_key "$env_file" verity_hash_b)
+            write_ab_env_atomic "$env_file" "$slot" "" "0" "$slot" "$va" "$vb"
+            echo "hyperos-update: confirmed slot '$slot' as active and last-good"
+        fi
+        exit 0
+        ;;
+    rollback)
+        require_persistent_root
+        slot=$(current_slot) || die "not booted in A/B slot mode"
+        target=$(inactive_slot "$slot")
+        esp_mnt=$(mktemp -d /run/hyperos/esp.XXXXXX)
+        trap 'umount "$esp_mnt" 2>/dev/null || true; rmdir "$esp_mnt" 2>/dev/null || true' EXIT
+        mount_esp "$esp_mnt"
+        env_file="$esp_mnt/$STATE_ENV_REL"
+        [ -f "$esp_mnt/boot/slot-${target}/bzImage" ] || die "no rollback kernel present for slot $target"
+        va=$(read_env_key "$env_file" verity_hash_a)
+        vb=$(read_env_key "$env_file" verity_hash_b)
+        write_ab_env_atomic "$env_file" "$target" "$target" "3" "$slot" "$va" "$vb"
+        echo "hyperos-update: scheduled rollback to slot '$target' (3 boot attempts)"
+        exit 0
+        ;;
+    apply)
+        [ "$#" -eq 2 ] || die "usage: hyperos-update apply <bundle-dir>"
+        bundle=$2
+        require_persistent_root
+        [ -d "$bundle" ] || die "bundle directory not found: $bundle"
+        manifest="$bundle/update-manifest.json"
+        [ -f "$manifest" ] || die "missing update-manifest.json in bundle"
+
+        mkdir -p /run/hyperos
+        exec 9>"$LOCK_FILE"
+        if command -v flock >/dev/null 2>&1; then
+            flock -n 9 || die "another update is already in progress"
+        fi
+
+        active=$(current_slot) || die "system is not booted in A/B slot mode"
+        target=$(inactive_slot "$active")
+        target_partuuid=$(slot_partuuid "$target")
+        target_dev=$(blkid -t "PARTUUID=$target_partuuid" -o device 2>/dev/null | head -n 1 || true)
+        [ -n "$target_dev" ] && [ -b "$target_dev" ] || die "inactive root partition ($target_partuuid) not found"
+
+        # Validate manifest fields strictly before opening any partition for writing.
+        arch=$(jq -er '.arch' "$manifest")
+        [ "$arch" = "x86_64" ] || die "unsupported architecture in manifest: $arch"
+        root_sha=$(jq -er '.root_image.sha256' "$manifest")
+        root_size=$(jq -er '.root_image.size_bytes' "$manifest")
+        verity_hash=$(jq -er '.verity.root_hash' "$manifest")
+        kernel_sha=$(jq -er '.kernel.sha256' "$manifest")
+        initrd_sha=$(jq -er '.initramfs.sha256' "$manifest")
+
+        printf '%s' "$root_sha" | grep -Eq '^[0-9a-f]{64}$' || die "invalid root_image sha256"
+        printf '%s' "$verity_hash" | grep -Eq '^[0-9a-f]{64}$' || die "invalid verity root_hash"
+        printf '%s' "$kernel_sha" | grep -Eq '^[0-9a-f]{64}$' || die "invalid kernel sha256"
+        printf '%s' "$initrd_sha" | grep -Eq '^[0-9a-f]{64}$' || die "invalid initramfs sha256"
+
+        root_img="$bundle/rootfs-verity.img"
+        kernel_img="$bundle/bzImage"
+        initrd_img="$bundle/initramfs.cpio.zst"
+        [ -f "$root_img" ] && [ -f "$kernel_img" ] && [ -f "$initrd_img" ] \
+            || die "incomplete update bundle (missing rootfs-verity.img, bzImage, or initramfs.cpio.zst)"
+
+        actual_root_size=$(wc -c < "$root_img")
+        [ "$actual_root_size" -eq "$root_size" ] || die "root image size mismatch"
+        part_bytes=$(blockdev --getsize64 "$target_dev" 2>/dev/null || echo 0)
+        [ "$root_size" -le "$part_bytes" ] || die "root image ($root_size B) exceeds slot $target capacity ($part_bytes B)"
+
+        echo "hyperos-update: verifying bundle digests..."
+        [ "$(sha256sum "$root_img" | awk '{print $1}')" = "$root_sha" ] || die "root image SHA-256 mismatch"
+        [ "$(sha256sum "$kernel_img" | awk '{print $1}')" = "$kernel_sha" ] || die "kernel SHA-256 mismatch"
+        [ "$(sha256sum "$initrd_img" | awk '{print $1}')" = "$initrd_sha" ] || die "initramfs SHA-256 mismatch"
+
+        echo "hyperos-update: writing inactive slot '$target' ($target_dev)..."
+        dd if="$root_img" of="$target_dev" bs=4M conv=fsync status=none
+        sync
+
+        echo "hyperos-update: reading back slot '$target' to verify integrity..."
+        readback_sha=$(head -c "$root_size" "$target_dev" | sha256sum | awk '{print $1}')
+        [ "$readback_sha" = "$root_sha" ] || die "read-back verification failed on $target_dev"
+
+        esp_mnt=$(mktemp -d /run/hyperos/esp.XXXXXX)
+        trap 'umount "$esp_mnt" 2>/dev/null || true; rmdir "$esp_mnt" 2>/dev/null || true' EXIT
+        mount_esp "$esp_mnt"
+
+        slot_esp_dir="$esp_mnt/boot/slot-${target}"
+        mkdir -p "$slot_esp_dir"
+        cp "$kernel_img" "$slot_esp_dir/bzImage.tmp"
+        cp "$initrd_img" "$slot_esp_dir/initramfs.cpio.zst.tmp"
+        sync
+        mv -f "$slot_esp_dir/bzImage.tmp" "$slot_esp_dir/bzImage"
+        mv -f "$slot_esp_dir/initramfs.cpio.zst.tmp" "$slot_esp_dir/initramfs.cpio.zst"
+        sync
+
+        env_file="$esp_mnt/$STATE_ENV_REL"
+        va=$(read_env_key "$env_file" verity_hash_a)
+        vb=$(read_env_key "$env_file" verity_hash_b)
+        if [ "$target" = "a" ]; then
+            va=$verity_hash
+        else
+            vb=$verity_hash
+        fi
+        write_ab_env_atomic "$env_file" "$active" "$target" "3" "$active" "$va" "$vb"
+        echo "hyperos-update: slot '$target' staged and activated for next boot (3 attempts; fallback='$active')."
+        exit 0
+        ;;
+    *)
+        usage >&2
+        exit 2
+        ;;
+esac

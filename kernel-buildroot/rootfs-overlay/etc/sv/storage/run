@@ -5,7 +5,14 @@ if ! mountpoint -q /var/lib/hyperos; then
 fi
 # Never format or silently fall back to the root filesystem on mount failure.
 awk '$2 == "/var/lib/hyperos" && $3 == "btrfs" { found=1 } END { exit !found }' /proc/mounts
-mkdir -p /var/lib/hyperos/base-images /var/lib/hyperos/instances
-chmod 0700 /var/lib/hyperos /var/lib/hyperos/base-images /var/lib/hyperos/instances
+mkdir -p /var/lib/hyperos/base-images /var/lib/hyperos/instances /var/lib/hyperos/captures
+chmod 0700 /var/lib/hyperos/base-images /var/lib/hyperos/instances
+if grep -q '^hyperos:' /etc/group 2>/dev/null; then
+    chgrp hyperos /var/lib/hyperos /var/lib/hyperos/captures
+    chmod 0710 /var/lib/hyperos
+    chmod 0750 /var/lib/hyperos/captures
+else
+    chmod 0700 /var/lib/hyperos /var/lib/hyperos/captures
+fi
 touch /run/hyperos/ready/storage
 exec sleep 2147483647

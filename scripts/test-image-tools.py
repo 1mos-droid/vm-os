@@ -146,6 +146,76 @@ print(json.dumps({'jsonrpc':'2.0','id':request['id'], **response}))
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('launch failed', result.stderr)
 
+    @unittest.skipUnless(shutil.which('jq'), 'jq is needed for the installed VM command')
+    def test_vm_command_standalone_subcommands(self):
+        bin_dir = self.root / 'bin-sub'
+        bin_dir.mkdir()
+        socat = bin_dir / 'socat'
+        socat.write_text('''#!/usr/bin/env python3
+import json, sys
+req = json.load(sys.stdin)
+m = req['method']
+if m == 'list_vms':
+    res = {'vms': []}
+elif m == 'assurance_status':
+    res = {'monitors': [{'id': 'HYP001', 'requirement': 'r', 'state': 'ok'}]}
+elif m == 'export_telemetry':
+    res = {'export_id': '9a4b2c1d-5e6f-4a7b-8c9d-0e1f2a3b4c5d', 'vm_id': req['params']['vm_id'],
+           'created_at': '2026-11-23T00:00:00Z', 'bytes': 256, 'records': 5}
+elif m == 'create_vm':
+    assert req['params']['disposable'] is True
+    assert req['params']['network_mode'] == 'nat'
+    res = {'vm_id': 'b6f51eed-8dc7-47f6-a8e7-81b6ae783a21', 'state': 'stopped'}
+else:
+    res = {'ok': True}
+print(json.dumps({'jsonrpc': '2.0', 'id': req['id'], 'result': res}))
+''')
+        socat.chmod(0o755)
+        env = dict(os.environ, PATH=str(bin_dir) + os.pathsep + os.environ['PATH'])
+        cmd = REPO / 'kernel-buildroot/rootfs-overlay/usr/bin/hyperos-vm'
+
+        r = subprocess.run([cmd, 'list'], env=env, capture_output=True, text=True, check=True)
+        self.assertEqual(json.loads(r.stdout), {'vms': []})
+
+        r = subprocess.run([cmd, 'assurance'], env=env, capture_output=True, text=True, check=True)
+        self.assertEqual(json.loads(r.stdout)['monitors'][0]['id'], 'HYP001')
+
+        r = subprocess.run(
+            [cmd, 'create', '--name', 'lab', '--image', 'alpine-test', '--net', 'nat', '--disposable'],
+            env=env, capture_output=True, text=True, check=True,
+        )
+        self.assertEqual(json.loads(r.stdout)['state'], 'stopped')
+
+        r = subprocess.run(
+            [cmd, 'telemetry', 'b6f51eed-8dc7-47f6-a8e7-81b6ae783a21'],
+            env=env, capture_output=True, text=True, check=True,
+        )
+        self.assertEqual(json.loads(r.stdout)['records'], 5)
+
+    def test_verity_ab_installer_and_research_builders_dry_run(self):
+        ab = subprocess.run([REPO / 'scripts/build-verity-ab.sh', '--dry-run'],
+                            capture_output=True, text=True, check=True)
+        self.assertIn('dm-verity', ab.stdout)
+
+        inst = subprocess.run([REPO / 'scripts/install-hyperos.sh', '--target', '/dev/null', '--dry-run'],
+                              capture_output=True, text=True, check=True)
+        self.assertIn('HYPEROS_DATA', inst.stdout)
+
+        sci = subprocess.run([REPO / 'guest-images/build-science-lab-guest.sh', '--dry-run'],
+                             capture_output=True, text=True, check=True)
+        self.assertIn('DISABLED', sci.stdout)
+        self.assertNotIn('NASA OPEN SOURCE AGREEMENT', sci.stdout)
+
+        sci_nosa = subprocess.run([REPO / 'guest-images/build-science-lab-guest.sh', '--with-nosa', '--dry-run'],
+                                  capture_output=True, text=True, check=True)
+        self.assertIn('NASA OPEN SOURCE AGREEMENT', sci_nosa.stdout)
+        self.assertIn('ENABLED', sci_nosa.stdout)
+
+        ana = subprocess.run([REPO / 'guest-images/build-analysis-guest.sh', '--dry-run'],
+                             capture_output=True, text=True, check=True)
+        self.assertIn('Open MCT', ana.stdout)
+        self.assertIn('ro,nofail', ana.stdout)
+
 
 if __name__ == '__main__':
     unittest.main()

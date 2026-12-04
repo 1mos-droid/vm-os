@@ -169,3 +169,54 @@ jobs:
             output/target/usr/bin/crosvm
             output/.config
             output/build/linux-6.12.20/.config
+
+  boot-test:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: hyperos-x86_64-hybrid-${{ github.sha }}
+          path: boot-artifact
+      - name: Install QEMU
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86
+      - name: Boot HyperOS image in QEMU and verify host startup
+        run: |
+          set -euo pipefail
+          cp --sparse=always boot-artifact/hyperos.img scratch-boot.img
+          truncate -s 2G scratch-boot.img
+          ACCEL="-accel tcg"
+          CPU="qemu64"
+          if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
+            ACCEL="-enable-kvm"
+            CPU="host"
+          fi
+          timeout 180 qemu-system-x86_64 \
+            $ACCEL -cpu "$CPU" -m 1024 -smp 2 \
+            -nographic -monitor none -no-reboot \
+            -drive file=scratch-boot.img,format=raw,if=virtio \
+            > boot-serial.log 2>&1 &
+          QEMU_PID=$!
+          ok=0
+          for _ in $(seq 1 150); do
+            if grep -q "hyperos-initramfs.*Mounting read-only EROFS" boot-serial.log && \
+               grep -q "Mounting persistent Btrfs data partition" boot-serial.log; then
+              ok=1
+              break
+            fi
+            kill -0 "$QEMU_PID" 2>/dev/null || break
+            sleep 1
+          done
+          kill "$QEMU_PID" 2>/dev/null || true
+          wait "$QEMU_PID" 2>/dev/null || true
+          tail -n 60 boot-serial.log || true
+          test "$ok" -eq 1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hyperos-boot-log-${{ github.sha }}
+          path: boot-serial.log
