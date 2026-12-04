@@ -1,8 +1,11 @@
 //! Native `crosvm` process supervisor and control-socket controller + `--dry-run` mock backend.
 
+use crate::auth::{CROSVM_UID_BASE, CROSVM_UID_MAX};
 use crate::rpc::{error_code, RpcError};
 use std::collections::HashMap;
+use std::fs::OpenOptions;
 use std::future::Future;
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Mutex;
@@ -37,12 +40,45 @@ pub struct CrosvmRunSpec {
     pub shared_dir: Option<PathBuf>,
     pub kernel_path: PathBuf,
     pub enable_gpu: bool,
+    /// Dedicated per-VM unprivileged UID (`61000..=61254`, never 0; `ARCHITECTURE.md` A2).
+    pub run_as_uid: u32,
+    /// Dedicated per-VM unprivileged GID (`61000..=61254`, never 0; `ARCHITECTURE.md` A2).
+    pub run_as_gid: u32,
+    /// Optional `kvm` supplementary GID granting `/dev/kvm` access (`root:kvm 0660`).
+    pub kvm_gid: Option<u32>,
 }
 
 impl CrosvmRunSpec {
+    /// Enforce `ARCHITECTURE.md` A2: `crosvm` must never run as UID/GID 0 and must stay
+    /// within the dedicated per-VM range `61000..=61254`.
+    pub fn validate_unprivileged(&self) -> Result<(), RpcError> {
+        if self.run_as_uid == 0 || self.run_as_gid == 0 {
+            return Err(RpcError::new(
+                error_code::INTERNAL_ERROR,
+                "crosvm must never run as UID 0 or GID 0",
+            ));
+        }
+        if !(CROSVM_UID_BASE..=CROSVM_UID_MAX).contains(&self.run_as_uid)
+            || !(CROSVM_UID_BASE..=CROSVM_UID_MAX).contains(&self.run_as_gid)
+            || self.run_as_uid != self.run_as_gid
+        {
+            return Err(RpcError::new(
+                error_code::INTERNAL_ERROR,
+                "crosvm UID/GID outside dedicated unprivileged VM range 61000-61254",
+            ));
+        }
+        Ok(())
+    }
+
     /// Generate exact `crosvm run` CLI arguments (no `--disable-sandbox`, preserving
     /// `crosvm`'s jail/seccomp isolation as required by `ARCHITECTURE.md`).
     pub fn to_crosvm_args(&self) -> Vec<String> {
+        let disk = self.disk_path.display().to_string();
+        self.to_crosvm_args_with_disk(&disk)
+    }
+
+    /// Generate `crosvm run` arguments using an explicit block device path (e.g. `/proc/self/fd/N`).
+    pub fn to_crosvm_args_with_disk(&self, disk_arg: &str) -> Vec<String> {
         let mut args = vec![
             "run".to_string(),
             "--cpus".to_string(),
@@ -50,7 +86,7 @@ impl CrosvmRunSpec {
             "--mem".to_string(),
             self.ram_mib.to_string(),
             "--block".to_string(),
-            format!("path={},root", self.disk_path.display()),
+            format!("path={disk_arg},root"),
             "--vsock".to_string(),
             format!("cid={}", self.vsock_cid),
             "--socket".to_string(),
@@ -208,6 +244,7 @@ impl CrosvmController {
 impl HypervisorController for CrosvmController {
     fn spawn_vm(&self, spec: CrosvmRunSpec) -> BoxFuture<'_, Result<SpawnedVm, RpcError>> {
         Box::pin(async move {
+            spec.validate_unprivileged()?;
             self.verify_kvm_and_binary()?;
             if !spec.kernel_path.is_file() {
                 return Err(RpcError::new(
@@ -222,16 +259,73 @@ impl HypervisorController for CrosvmController {
                 )
             })?;
 
-            let args = spec.to_crosvm_args();
-            let mut child = Command::new(&self.crosvm_bin)
-                .args(&args)
+            // Open the VM disk as root and hand the inherited FD to the unprivileged crosvm
+            // child so `/var/lib/hyperos/instances` remains root-only (0700).
+            let disk_file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&spec.disk_path)
+                .map_err(|_| RpcError::new(error_code::IO_FAILURE, "failed to open VM disk"))?;
+            let disk_fd = disk_file.as_raw_fd();
+            let disk_arg = format!("/proc/self/fd/{disk_fd}");
+            let args = spec.to_crosvm_args_with_disk(&disk_arg);
+
+            let uid = spec.run_as_uid;
+            let gid = spec.run_as_gid;
+            let kvm_gid = spec.kvm_gid;
+
+            let mut cmd = Command::new(&self.crosvm_bin);
+            cmd.args(&args)
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-                .map_err(|_| {
-                    RpcError::new(error_code::IO_FAILURE, "failed to launch crosvm process")
-                })?;
+                .stderr(std::process::Stdio::null());
+
+            // SAFETY: only async-signal-safe syscalls (fcntl, setgroups, setresgid, setresuid,
+            // geteuid, getegid) execute in the child before execve.
+            unsafe {
+                cmd.pre_exec(move || {
+                    // Allow the child to open `/proc/self/fd/<disk_fd>` across execve.
+                    let flags = libc::fcntl(disk_fd, libc::F_GETFD);
+                    if flags < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if libc::fcntl(disk_fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+
+                    // Supplementary groups are strictly `[kvm]` (or empty if no kvm group).
+                    let sg_rc = match kvm_gid {
+                        Some(kg) => {
+                            let g = kg as libc::gid_t;
+                            libc::setgroups(1, &g)
+                        }
+                        None => libc::setgroups(0, std::ptr::null()),
+                    };
+                    if sg_rc != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+
+                    if libc::setresgid(gid, gid, gid) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if libc::setresuid(uid, uid, uid) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if libc::geteuid() == 0 || libc::getegid() == 0 {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            "refusing to exec crosvm as UID 0 or GID 0",
+                        ));
+                    }
+                    Ok(())
+                });
+            }
+
+            let mut child = cmd.spawn().map_err(|_| {
+                RpcError::new(error_code::IO_FAILURE, "failed to launch crosvm process")
+            })?;
+            // Close the parent's handle now that the child has inherited its own FD.
+            drop(disk_file);
 
             let pid = child.id();
             let vm_id = spec.vm_id.clone();
@@ -374,6 +468,9 @@ pub enum MockHypervisorEvent {
     Spawn {
         vm_id: String,
         args: Vec<String>,
+        run_as_uid: u32,
+        run_as_gid: u32,
+        kvm_gid: Option<u32>,
     },
     Suspend {
         vm_id: String,
@@ -438,6 +535,7 @@ impl MockHypervisor {
 impl HypervisorController for MockHypervisor {
     fn spawn_vm(&self, spec: CrosvmRunSpec) -> BoxFuture<'_, Result<SpawnedVm, RpcError>> {
         Box::pin(async move {
+            spec.validate_unprivileged()?;
             let args = spec.to_crosvm_args();
             let pid = {
                 let mut p = self.next_pid.lock().unwrap();
@@ -452,6 +550,9 @@ impl HypervisorController for MockHypervisor {
                 .push(MockHypervisorEvent::Spawn {
                     vm_id: spec.vm_id,
                     args,
+                    run_as_uid: spec.run_as_uid,
+                    run_as_gid: spec.run_as_gid,
+                    kvm_gid: spec.kvm_gid,
                 });
             Ok(SpawnedVm {
                 pid: Some(pid),
@@ -564,9 +665,8 @@ impl HypervisorController for MockHypervisor {
 mod tests {
     use super::*;
 
-    #[test]
-    fn generates_expected_crosvm_cli_flags_for_isolated_and_networked_vms() {
-        let spec_iso = CrosvmRunSpec {
+    fn sample_spec(uid: u32, gid: u32) -> CrosvmRunSpec {
+        CrosvmRunSpec {
             vm_id: "b6f51eed-8dc7-47f6-a8e7-81b6ae783a21".to_string(),
             vcpu_count: 2,
             ram_mib: 1024,
@@ -578,7 +678,16 @@ mod tests {
             shared_dir: None,
             kernel_path: PathBuf::from("/boot/bzImage"),
             enable_gpu: true,
-        };
+            run_as_uid: uid,
+            run_as_gid: gid,
+            kvm_gid: Some(78),
+        }
+    }
+
+    #[test]
+    fn generates_expected_crosvm_cli_flags_for_isolated_and_networked_vms() {
+        let spec_iso = sample_spec(61_000, 61_000);
+        assert!(spec_iso.validate_unprivileged().is_ok());
         let args_iso = spec_iso.to_crosvm_args();
         assert_eq!(args_iso[0], "run");
         assert!(!args_iso.contains(&"--balloon".to_string()));
@@ -591,6 +700,9 @@ mod tests {
         assert!(args_iso.contains(&"backend=2d".to_string()));
         assert!(!args_iso.contains(&"--net".to_string()));
         assert!(!args_iso.contains(&"--disable-sandbox".to_string()));
+
+        let fd_args = spec_iso.to_crosvm_args_with_disk("/proc/self/fd/7");
+        assert!(fd_args.contains(&"path=/proc/self/fd/7,root".to_string()));
 
         let mut spec_net = spec_iso;
         spec_net.tap_name = Some("hvmtapb6f51eed".to_string());
@@ -622,6 +734,38 @@ mod tests {
                 "/run/hyperos/c.sock"
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn spawn_path_never_allows_crosvm_as_uid_zero() {
+        let controller = CrosvmController::default_hyperos();
+        let root_spec = sample_spec(0, 0);
+        let err = controller.spawn_vm(root_spec.clone()).await.err().unwrap();
+        assert_eq!(err.code, error_code::INTERNAL_ERROR);
+        assert!(err.message.contains("UID 0"));
+
+        let out_of_range = sample_spec(1000, 1000);
+        assert_eq!(
+            controller.spawn_vm(out_of_range).await.err().unwrap().code,
+            error_code::INTERNAL_ERROR
+        );
+
+        let mock = MockHypervisor::new();
+        assert_eq!(
+            mock.spawn_vm(root_spec).await.err().unwrap().code,
+            error_code::INTERNAL_ERROR
+        );
+        let valid = sample_spec(61_005, 61_005);
+        assert!(mock.spawn_vm(valid).await.is_ok());
+        assert!(matches!(
+            &mock.events()[0],
+            MockHypervisorEvent::Spawn {
+                run_as_uid: 61_005,
+                run_as_gid: 61_005,
+                kvm_gid: Some(78),
+                ..
+            }
+        ));
     }
 
     #[tokio::test]

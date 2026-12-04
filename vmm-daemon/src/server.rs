@@ -366,6 +366,7 @@ async fn dispatch_call(manager: &Arc<VmManager>, id: &str, call: RpcCall) -> Vec
         RpcCall::StopCapture(p) => respond(id, manager.stop_capture(&p.vm_id).await),
         RpcCall::ListCaptures(p) => respond(id, manager.list_captures(&p.vm_id).await),
         RpcCall::AssuranceStatus(_) => encode_or_error(id, &manager.assurance_status()),
+        RpcCall::ExportTelemetry(p) => respond(id, manager.export_telemetry(&p.vm_id).await),
         RpcCall::DeleteCapture(p) => {
             respond(id, manager.delete_capture(&p.vm_id, &p.capture_id).await)
         }

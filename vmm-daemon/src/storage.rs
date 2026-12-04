@@ -632,6 +632,77 @@ impl StorageManager {
         Ok(file)
     }
 
+    /// Path for a read-only telemetry export (`captures/<vm_id>/<export_id>.jsonl`).
+    pub fn telemetry_jsonl_path(&self, vm_id: &str, export_id: &str) -> PathBuf {
+        self.capture_vm_dir(vm_id)
+            .join(format!("{export_id}.jsonl"))
+    }
+
+    /// Atomically write JSON Lines telemetry to `captures/<vm_id>/<export_id>.jsonl`
+    /// with `root:hyperos 0640` permissions (`ARCHITECTURE.md`, R5).
+    pub fn write_telemetry_export(
+        &self,
+        vm_id: &str,
+        export_id: &str,
+        lines: &[String],
+    ) -> Result<u64, RpcError> {
+        let dir = self.capture_vm_dir(vm_id);
+        fs::create_dir_all(&dir).map_err(map_io_err)?;
+        self.apply_capture_access(&dir, 0o750)?;
+
+        let path = self.telemetry_jsonl_path(vm_id, export_id);
+        let mut payload = Vec::new();
+        for line in lines {
+            payload.extend_from_slice(line.as_bytes());
+            payload.push(b'\n');
+        }
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = dir.join(format!(
+            ".{export_id}.jsonl.tmp.{}.{seq}",
+            std::process::id()
+        ));
+        {
+            let mut f = OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&tmp)
+                .map_err(map_io_err)?;
+            f.write_all(&payload).map_err(map_io_err)?;
+            f.sync_all().map_err(map_io_err)?;
+        }
+        self.apply_capture_access(&tmp, 0o640)?;
+        fs::rename(&tmp, &path).map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            map_io_err(e)
+        })?;
+        sync_dir(&dir)?;
+        Ok(payload.len() as u64)
+    }
+
+    /// Transfer ownership of a VM's active disk image to its dedicated unprivileged UID/GID
+    /// (`ARCHITECTURE.md` A2). No-ops when running unprivileged (`--dry-run` tests).
+    pub fn set_vm_disk_owner(&self, vm_id: &str, uid: u32, gid: u32) -> Result<(), RpcError> {
+        if unsafe { libc::geteuid() } != 0 {
+            return Ok(());
+        }
+        let disk = self.instance_disk_path(vm_id);
+        if disk.is_file() {
+            std::os::unix::fs::chown(&disk, Some(uid), Some(gid)).map_err(map_io_err)?;
+        }
+        Ok(())
+    }
+
+    /// Restore a VM's active disk image back to `root:root` ownership on stop/crash/reconcile.
+    pub fn restore_vm_disk_owner_root(&self, vm_id: &str) {
+        if unsafe { libc::geteuid() } != 0 {
+            return;
+        }
+        let disk = self.instance_disk_path(vm_id);
+        if disk.is_file() {
+            let _ = std::os::unix::fs::chown(&disk, Some(0), Some(0));
+        }
+    }
+
     /// Atomically persist a Capture object next to its pcap file.
     pub fn save_capture(&self, capture: &Capture) -> Result<(), RpcError> {
         let path = self.capture_metadata_path(&capture.vm_id, &capture.capture_id);

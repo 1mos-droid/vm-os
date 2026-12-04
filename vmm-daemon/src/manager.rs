@@ -3,6 +3,7 @@
 //! packet capture, runtime assurance monitoring, and SIGTERM shutdown.
 
 use crate::assurance::{self, HyperosSample};
+use crate::auth::{lookup_kvm_gid, VmUidAllocator};
 use crate::capture::{CaptureHandle, CAPTURE_LIMIT_BYTES};
 use crate::hypervisor::{
     ChildExitReason, CrosvmRunSpec, HypervisorController, DEFAULT_GUEST_KERNEL,
@@ -11,8 +12,9 @@ use crate::network::{NetworkAllocation, NetworkController};
 use crate::rpc::{
     balloon_bytes, error_code, is_valid_image_id, is_valid_uuid, is_valid_vm_name,
     AssuranceMonitor, AssuranceStatusResult, Capture, CaptureState, CreateVmParams, EmptyParams,
-    ListCapturesResult, ListSnapshotsResult, ListVmsResult, NetworkMode, RpcError, Snapshot, Vm,
-    VmState, HOST_RAM_RESERVE_MIB, MAX_VCPU_COUNT, MAX_VM_RAM_MIB, MIN_VCPU_COUNT, MIN_VM_RAM_MIB,
+    ListCapturesResult, ListSnapshotsResult, ListVmsResult, NetworkMode, RpcError, Snapshot,
+    TelemetryExport, Vm, VmState, HOST_RAM_RESERVE_MIB, MAX_VCPU_COUNT, MAX_VM_RAM_MIB,
+    MIN_VCPU_COUNT, MIN_VM_RAM_MIB,
 };
 use crate::storage::{DaemonVmPolicy, StorageManager};
 use std::collections::{BTreeMap, HashMap};
@@ -67,6 +69,8 @@ struct ManagedVm {
     policy: DaemonVmPolicy,
     network: Option<NetworkAllocation>,
     runtime_dir: Option<PathBuf>,
+    /// Dedicated unprivileged UID/GID (`61000..=61254`) allocated while running/paused.
+    vm_uid: Option<u32>,
 }
 
 /// Central VM control plane shared across concurrent JSON-RPC connections.
@@ -77,6 +81,10 @@ pub struct VmManager {
     runtime_root: PathBuf,
     kernel_path: PathBuf,
     host: HostResources,
+    dry_run: bool,
+    kvm_gid: Option<u32>,
+    /// Dedicated per-VM unprivileged UID/GID allocator (`61000..=61254`, never 0).
+    uid_allocator: std::sync::Mutex<VmUidAllocator>,
     /// Global serialization for storage allocations and admission accounting.
     storage_lock: Mutex<()>,
     /// Per-VM mutation locks preventing concurrent state races on the same VM.
@@ -102,11 +110,11 @@ impl VmManager {
         dry_run: bool,
     ) -> Result<Arc<Self>, String> {
         let runtime_root = runtime_root.as_ref().to_path_buf();
-        // The runtime root's own mode belongs to the socket server (0700, or 0750 for
-        // the control group); per-VM runtime state stays root-only.
+        // `/run/hyperos/vms` is traverse-only (0711) so each unprivileged crosvm UID can
+        // reach its own `0700 uid:gid` per-VM directory without listing sibling VMs.
         fs::create_dir_all(runtime_root.join("vms"))
             .map_err(|e| format!("failed to create runtime vms dir: {e}"))?;
-        let _ = fs::set_permissions(runtime_root.join("vms"), fs::Permissions::from_mode(0o700));
+        let _ = fs::set_permissions(runtime_root.join("vms"), fs::Permissions::from_mode(0o711));
 
         let reconciled = Self::reconcile_on_startup(&storage, &runtime_root, dry_run)?;
         storage.reconcile_captures()?;
@@ -118,6 +126,9 @@ impl VmManager {
             runtime_root,
             kernel_path: kernel_path.as_ref().to_path_buf(),
             host,
+            dry_run,
+            kvm_gid: lookup_kvm_gid(),
+            uid_allocator: std::sync::Mutex::new(VmUidAllocator::new()),
             storage_lock: Mutex::new(()),
             vm_locks: Mutex::new(HashMap::new()),
             vms: RwLock::new(reconciled),
@@ -206,6 +217,8 @@ impl VmManager {
                 }
                 if rec.vm.disposable {
                     let _ = storage.delete_vm_overlay(&rec.vm.vm_id);
+                } else {
+                    storage.restore_vm_disk_owner_root(&rec.vm.vm_id);
                 }
                 storage
                     .save_vm_metadata(&rec.vm)
@@ -225,6 +238,7 @@ impl VmManager {
                     policy: rec.policy,
                     network: None,
                     runtime_dir: None,
+                    vm_uid: None,
                 },
             );
         }
@@ -340,9 +354,30 @@ impl VmManager {
                 policy,
                 network: None,
                 runtime_dir: None,
+                vm_uid: None,
             },
         );
         Ok(vm)
+    }
+
+    fn allocate_vm_uid(&self) -> Result<u32, RpcError> {
+        self.uid_allocator
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .allocate()
+            .ok_or_else(|| {
+                RpcError::new(
+                    error_code::INSUFFICIENT_RESOURCES,
+                    "no available unprivileged crosvm UID slots (61000-61254 exhausted)",
+                )
+            })
+    }
+
+    fn release_vm_uid(&self, uid: u32) {
+        self.uid_allocator
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .release(uid);
     }
 
     pub async fn start_vm(self: &Arc<Self>, vm_id: &str) -> Result<Vm, RpcError> {
@@ -391,27 +426,54 @@ impl VmManager {
                     ));
                 }
 
+                // Allocate a dedicated unprivileged UID/GID (`61000..=61254`, never 0).
+                let vm_uid = self.allocate_vm_uid()?;
+
                 // Ensure CoW disk exists (re-clones a fresh overlay for a disposable VM).
-                let disk_path = self.storage.ensure_vm_overlay(&current_vm)?;
+                let disk_path = match self.storage.ensure_vm_overlay(&current_vm) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        self.release_vm_uid(vm_uid);
+                        return Err(err);
+                    }
+                };
+                if let Err(err) = self.storage.set_vm_disk_owner(vm_id, vm_uid, vm_uid) {
+                    self.release_vm_uid(vm_uid);
+                    return Err(err);
+                }
 
                 let rt_dir = self.runtime_vm_dir(vm_id);
                 let jail_dir = rt_dir.join("jail");
-                fs::create_dir_all(&jail_dir).map_err(|_| {
+                if let Err(err) = fs::create_dir_all(&jail_dir).map_err(|_| {
                     RpcError::new(
                         error_code::IO_FAILURE,
                         "failed to create VM runtime directory",
                     )
-                })?;
+                }) {
+                    self.storage.restore_vm_disk_owner_root(vm_id);
+                    self.release_vm_uid(vm_uid);
+                    return Err(err);
+                }
                 let _ = fs::set_permissions(&rt_dir, fs::Permissions::from_mode(0o700));
                 let _ = fs::set_permissions(&jail_dir, fs::Permissions::from_mode(0o700));
+                if !self.dry_run && unsafe { libc::geteuid() } == 0 {
+                    let _ = std::os::unix::fs::chown(&rt_dir, Some(vm_uid), Some(vm_uid));
+                    let _ = std::os::unix::fs::chown(&jail_dir, Some(vm_uid), Some(vm_uid));
+                }
 
-                let net_alloc = match self.network.setup(vm_id, current_vm.network_mode) {
-                    Ok(alloc) => alloc,
-                    Err(err) => {
-                        let _ = fs::remove_dir_all(&rt_dir);
-                        return Err(err);
-                    }
-                };
+                let net_alloc =
+                    match self
+                        .network
+                        .setup(vm_id, current_vm.network_mode, Some((vm_uid, vm_uid)))
+                    {
+                        Ok(alloc) => alloc,
+                        Err(err) => {
+                            let _ = fs::remove_dir_all(&rt_dir);
+                            self.storage.restore_vm_disk_owner_root(vm_id);
+                            self.release_vm_uid(vm_uid);
+                            return Err(err);
+                        }
+                    };
 
                 let control_socket = self.control_socket_path(vm_id);
                 let spec = CrosvmRunSpec {
@@ -426,6 +488,9 @@ impl VmManager {
                     shared_dir: None,
                     kernel_path: self.kernel_path.clone(),
                     enable_gpu: true,
+                    run_as_uid: vm_uid,
+                    run_as_gid: vm_uid,
+                    kvm_gid: self.kvm_gid,
                 };
 
                 let spawned = match self.hypervisor.spawn_vm(spec).await {
@@ -435,6 +500,8 @@ impl VmManager {
                             self.network.teardown(alloc);
                         }
                         let _ = fs::remove_dir_all(&rt_dir);
+                        self.storage.restore_vm_disk_owner_root(vm_id);
+                        self.release_vm_uid(vm_uid);
                         return Err(err);
                     }
                 };
@@ -461,6 +528,7 @@ impl VmManager {
                             entry.policy = next_policy;
                             entry.network = net_alloc.clone();
                             entry.runtime_dir = Some(rt_dir.clone());
+                            entry.vm_uid = Some(vm_uid);
                             Ok(next_vm)
                         }
                         Err(err) => Err(err),
@@ -475,6 +543,8 @@ impl VmManager {
                             self.network.teardown(alloc);
                         }
                         let _ = fs::remove_dir_all(&rt_dir);
+                        self.storage.restore_vm_disk_owner_root(vm_id);
+                        self.release_vm_uid(vm_uid);
                         return Err(err);
                     }
                 };
@@ -514,8 +584,13 @@ impl VmManager {
         if let Some(rt_dir) = entry.runtime_dir.take() {
             let _ = fs::remove_dir_all(&rt_dir);
         }
+        if let Some(uid) = entry.vm_uid.take() {
+            self.release_vm_uid(uid);
+        }
         if entry.vm.disposable {
             let _ = self.storage.delete_vm_overlay(vm_id);
+        } else {
+            self.storage.restore_vm_disk_owner_root(vm_id);
         }
         entry.vm.state = VmState::Failed;
         entry.policy.last_pid = None;
@@ -601,10 +676,15 @@ impl VmManager {
                 let _ = fs::remove_dir_all(&rt_dir);
             }
         }
+        if let Some(uid) = entry.vm_uid.take() {
+            self.release_vm_uid(uid);
+        }
 
-        // A disposable VM's writable disk is discarded on every stop.
+        // A disposable VM's writable disk is discarded on every stop; persistent disks return to root.
         if entry.vm.disposable {
             self.storage.delete_vm_overlay(vm_id)?;
+        } else {
+            self.storage.restore_vm_disk_owner_root(vm_id);
         }
 
         entry.vm.state = VmState::Stopped;
@@ -1022,6 +1102,109 @@ impl VmManager {
         }
     }
 
+    /// Export read-only Space telemetry (CPU/RSS, balloon, network counters, captures,
+    /// assurance state) as JSON Lines to `captures/<vm_id>/<export_id>.jsonl` (R5).
+    pub async fn export_telemetry(&self, vm_id: &str) -> Result<TelemetryExport, RpcError> {
+        let (vm, pid, vm_uid, tap_name) = {
+            if !is_valid_uuid(vm_id) {
+                return Err(RpcError::new(error_code::INVALID_PARAMS, "invalid vm_id"));
+            }
+            let map = self.vms.read().await;
+            let entry = map
+                .get(vm_id)
+                .ok_or_else(|| RpcError::new(error_code::NOT_FOUND, "VM not found"))?;
+            (
+                entry.vm.clone(),
+                entry.policy.last_pid,
+                entry.vm_uid,
+                entry.network.as_ref().map(|n| n.tap_name.clone()),
+            )
+        };
+
+        let timestamp = utc_rfc3339_seconds();
+        let captures = self.list_captures(vm_id).await?.captures;
+        let assurance = self.assurance_status();
+
+        let (cpu_utime_ticks, cpu_stime_ticks, rss_kib) =
+            pid.map(read_process_metrics).unwrap_or((None, None, None));
+        let net_counters = tap_name.as_deref().map(read_tap_counters);
+
+        let mut lines = Vec::with_capacity(5);
+        lines.push(
+            serde_json::json!({
+                "timestamp": timestamp,
+                "kind": "vm_state",
+                "vm_id": vm.vm_id,
+                "name": vm.name,
+                "state": vm.state,
+                "vcpu_count": vm.vcpu_count,
+                "ram_mib": vm.ram_mib,
+                "balloon_target_mib": vm.balloon_target_mib,
+                "network_mode": vm.network_mode,
+                "disposable": vm.disposable,
+                "run_as_uid": vm_uid,
+            })
+            .to_string(),
+        );
+        lines.push(
+            serde_json::json!({
+                "timestamp": timestamp,
+                "kind": "process_metrics",
+                "vm_id": vm.vm_id,
+                "pid": pid,
+                "cpu_utime_ticks": cpu_utime_ticks,
+                "cpu_stime_ticks": cpu_stime_ticks,
+                "rss_kib": rss_kib,
+            })
+            .to_string(),
+        );
+        lines.push(
+            serde_json::json!({
+                "timestamp": timestamp,
+                "kind": "network_counters",
+                "vm_id": vm.vm_id,
+                "tap": tap_name,
+                "rx_bytes": net_counters.map(|c| c.rx_bytes),
+                "tx_bytes": net_counters.map(|c| c.tx_bytes),
+                "rx_packets": net_counters.map(|c| c.rx_packets),
+                "tx_packets": net_counters.map(|c| c.tx_packets),
+            })
+            .to_string(),
+        );
+        lines.push(
+            serde_json::json!({
+                "timestamp": timestamp,
+                "kind": "captures",
+                "vm_id": vm.vm_id,
+                "count": captures.len(),
+                "captures": captures,
+            })
+            .to_string(),
+        );
+        lines.push(
+            serde_json::json!({
+                "timestamp": timestamp,
+                "kind": "assurance",
+                "vm_id": vm.vm_id,
+                "monitors": assurance.monitors,
+            })
+            .to_string(),
+        );
+
+        let export_id = uuid::Uuid::new_v4().hyphenated().to_string();
+        let records = lines.len() as u64;
+        let bytes = self
+            .storage
+            .write_telemetry_export(vm_id, &export_id, &lines)?;
+        Ok(TelemetryExport {
+            export_id,
+            vm_id: vm_id.to_string(),
+            created_at: timestamp,
+            bytes,
+            records,
+        })
+    }
+
     /// Gracefully stop all active VMs and persist metadata before daemon exit (`SIGTERM`).
     pub async fn shutdown_all(&self) {
         let active_ids: Vec<String> = {
@@ -1062,4 +1245,52 @@ fn utc_rfc3339_seconds() -> String {
     let year = y + if m <= 2 { 1 } else { 0 };
 
     format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TapCounters {
+    rx_bytes: u64,
+    tx_bytes: u64,
+    rx_packets: u64,
+    tx_packets: u64,
+}
+
+fn read_process_metrics(pid: u32) -> (Option<u64>, Option<u64>, Option<u64>) {
+    let (utime, stime) = fs::read_to_string(format!("/proc/{pid}/stat"))
+        .ok()
+        .and_then(|text| {
+            let after_comm = text.rsplit_once(") ")?.1;
+            let fields: Vec<&str> = after_comm.split_whitespace().collect();
+            // After `comm`, field index 11 is utime (field 14) and 12 is stime (field 15).
+            let u = fields.get(11)?.parse::<u64>().ok()?;
+            let s = fields.get(12)?.parse::<u64>().ok()?;
+            Some((Some(u), Some(s)))
+        })
+        .unwrap_or((None, None));
+
+    let rss_kib = fs::read_to_string(format!("/proc/{pid}/status"))
+        .ok()
+        .and_then(|text| {
+            text.lines().find_map(|line| {
+                let rest = line.strip_prefix("VmRSS:")?;
+                rest.split_whitespace().next()?.parse::<u64>().ok()
+            })
+        });
+
+    (utime, stime, rss_kib)
+}
+
+fn read_tap_counters(tap: &str) -> TapCounters {
+    let read_stat = |name: &str| -> u64 {
+        fs::read_to_string(format!("/sys/class/net/{tap}/statistics/{name}"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+    };
+    TapCounters {
+        rx_bytes: read_stat("rx_bytes"),
+        tx_bytes: read_stat("tx_bytes"),
+        rx_packets: read_stat("rx_packets"),
+        tx_packets: read_stat("tx_packets"),
+    }
 }

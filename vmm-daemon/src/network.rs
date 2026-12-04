@@ -27,11 +27,18 @@ pub struct NetworkAllocation {
     /// against it (the kernel normalises rules, e.g. merges adjacent ranges, so
     /// a fixed text match would be brittle).
     pub ruleset_baseline: Option<String>,
+    /// Unprivileged `(uid, gid)` owning this VM's TAP device (`ARCHITECTURE.md` A2).
+    pub tap_owner: Option<(u32, u32)>,
 }
 
 /// Abstract network sandbox controller implemented for Linux (`ip`/`nft`) and `--dry-run`.
 pub trait NetworkController: Send + Sync {
-    fn setup(&self, vm_id: &str, mode: NetworkMode) -> Result<Option<NetworkAllocation>, RpcError>;
+    fn setup(
+        &self,
+        vm_id: &str,
+        mode: NetworkMode,
+        tap_owner: Option<(u32, u32)>,
+    ) -> Result<Option<NetworkAllocation>, RpcError>;
     fn teardown(&self, alloc: &NetworkAllocation);
     /// Open a frame source seeing both directions of the VM's TAP.
     fn open_capture(&self, alloc: &NetworkAllocation) -> Result<Box<dyn PacketSource>, RpcError>;
@@ -60,7 +67,12 @@ fn allocate_slot(used: &mut HashSet<u8>) -> Result<u8, RpcError> {
     ))
 }
 
-fn build_allocation(vm_id: &str, mode: NetworkMode, slot: u8) -> NetworkAllocation {
+fn build_allocation(
+    vm_id: &str,
+    mode: NetworkMode,
+    slot: u8,
+    tap_owner: Option<(u32, u32)>,
+) -> NetworkAllocation {
     let short = short_id(vm_id);
     match mode {
         NetworkMode::Nat => NetworkAllocation {
@@ -73,6 +85,7 @@ fn build_allocation(vm_id: &str, mode: NetworkMode, slot: u8) -> NetworkAllocati
             guest_ip: format!("10.200.{slot}.2"),
             subnet_slot: slot,
             ruleset_baseline: None,
+            tap_owner,
         },
         NetworkMode::HostOnly => NetworkAllocation {
             vm_id: vm_id.to_string(),
@@ -84,9 +97,29 @@ fn build_allocation(vm_id: &str, mode: NetworkMode, slot: u8) -> NetworkAllocati
             guest_ip: format!("10.201.{slot}.2"),
             subnet_slot: slot,
             ruleset_baseline: None,
+            tap_owner,
         },
         NetworkMode::Isolated => unreachable!("isolated mode allocates no NIC"),
     }
+}
+
+/// Build `ip tuntap add` argument array assigning TAP ownership to the VM's unprivileged UID/GID.
+pub fn build_tuntap_add_args(tap_name: &str, owner: Option<(u32, u32)>) -> Vec<String> {
+    let mut args = vec![
+        "tuntap".to_string(),
+        "add".to_string(),
+        "dev".to_string(),
+        tap_name.to_string(),
+        "mode".to_string(),
+        "tap".to_string(),
+    ];
+    if let Some((uid, gid)) = owner {
+        args.push("user".to_string());
+        args.push(uid.to_string());
+        args.push("group".to_string());
+        args.push(gid.to_string());
+    }
+    args
 }
 
 /// Production Linux network controller using `ip` and `nft` (`nftables`).
@@ -289,7 +322,12 @@ pub fn build_host_only_nft_ruleset(alloc: &NetworkAllocation, bridge: &str) -> S
 }
 
 impl NetworkController for LinuxNetworkController {
-    fn setup(&self, vm_id: &str, mode: NetworkMode) -> Result<Option<NetworkAllocation>, RpcError> {
+    fn setup(
+        &self,
+        vm_id: &str,
+        mode: NetworkMode,
+        tap_owner: Option<(u32, u32)>,
+    ) -> Result<Option<NetworkAllocation>, RpcError> {
         if mode == NetworkMode::Isolated {
             return Ok(None);
         }
@@ -304,10 +342,12 @@ impl NetworkController for LinuxNetworkController {
             let mut guard = self.used_slots.lock().unwrap();
             allocate_slot(&mut guard)?
         };
-        let mut alloc = build_allocation(vm_id, mode, slot);
+        let mut alloc = build_allocation(vm_id, mode, slot, tap_owner);
 
         let setup_res = (|| -> Result<(), RpcError> {
-            Self::run_ip(&["tuntap", "add", "dev", &alloc.tap_name, "mode", "tap"])?;
+            let tuntap_args = build_tuntap_add_args(&alloc.tap_name, tap_owner);
+            let tuntap_refs: Vec<&str> = tuntap_args.iter().map(String::as_str).collect();
+            Self::run_ip(&tuntap_refs)?;
 
             match mode {
                 NetworkMode::Nat => {
@@ -463,7 +503,12 @@ impl MockNetworkController {
 }
 
 impl NetworkController for MockNetworkController {
-    fn setup(&self, vm_id: &str, mode: NetworkMode) -> Result<Option<NetworkAllocation>, RpcError> {
+    fn setup(
+        &self,
+        vm_id: &str,
+        mode: NetworkMode,
+        tap_owner: Option<(u32, u32)>,
+    ) -> Result<Option<NetworkAllocation>, RpcError> {
         if mode == NetworkMode::Isolated {
             return Ok(None);
         }
@@ -471,7 +516,7 @@ impl NetworkController for MockNetworkController {
             let mut guard = self.used_slots.lock().unwrap();
             allocate_slot(&mut guard)?
         };
-        let mut alloc = build_allocation(vm_id, mode, slot);
+        let mut alloc = build_allocation(vm_id, mode, slot, tap_owner);
         alloc.ruleset_baseline = Some(format!("mock table {}", alloc.nft_table));
         self.active.lock().unwrap().push(alloc.clone());
         Ok(Some(alloc))
@@ -508,29 +553,37 @@ mod tests {
         assert!(net
             .setup(
                 "b6f51eed-8dc7-47f6-a8e7-81b6ae783a21",
-                NetworkMode::Isolated
+                NetworkMode::Isolated,
+                Some((61_000, 61_000)),
             )
             .unwrap()
             .is_none());
 
         let nat = net
-            .setup("b6f51eed-8dc7-47f6-a8e7-81b6ae783a21", NetworkMode::Nat)
+            .setup(
+                "b6f51eed-8dc7-47f6-a8e7-81b6ae783a21",
+                NetworkMode::Nat,
+                Some((61_000, 61_000)),
+            )
             .unwrap()
             .unwrap();
         assert!(nat.bridge_name.is_none());
         assert!(nat.tap_name.starts_with("hvmtap"));
         assert_eq!(nat.subnet_slot, 1);
+        assert_eq!(nat.tap_owner, Some((61_000, 61_000)));
 
         let host_only = net
             .setup(
                 "4f281e57-3717-40fe-9d90-025f37962bbd",
                 NetworkMode::HostOnly,
+                Some((61_001, 61_001)),
             )
             .unwrap()
             .unwrap();
         assert!(host_only.bridge_name.is_some());
         assert_eq!(host_only.subnet_slot, 2);
         assert_ne!(nat.host_cidr, host_only.host_cidr);
+        assert_eq!(host_only.tap_owner, Some((61_001, 61_001)));
 
         net.teardown(&nat);
         net.teardown(&host_only);
@@ -539,9 +592,36 @@ mod tests {
     }
 
     #[test]
+    fn generates_tuntap_args_with_unprivileged_owner() {
+        assert_eq!(
+            build_tuntap_add_args("hvmtap1234", Some((61_005, 61_005))),
+            vec![
+                "tuntap",
+                "add",
+                "dev",
+                "hvmtap1234",
+                "mode",
+                "tap",
+                "user",
+                "61005",
+                "group",
+                "61005"
+            ]
+        );
+        assert_eq!(
+            build_tuntap_add_args("hvmtap1234", None),
+            vec!["tuntap", "add", "dev", "hvmtap1234", "mode", "tap"]
+        );
+    }
+
+    #[test]
     fn generates_strict_nftables_rulesets_and_validates_ifnames() {
-        let nat_alloc =
-            build_allocation("b6f51eed-8dc7-47f6-a8e7-81b6ae783a21", NetworkMode::Nat, 7);
+        let nat_alloc = build_allocation(
+            "b6f51eed-8dc7-47f6-a8e7-81b6ae783a21",
+            NetworkMode::Nat,
+            7,
+            Some((61_000, 61_000)),
+        );
         let nat_rules = build_nat_nft_ruleset(&nat_alloc, "eth0");
         assert!(nat_rules.contains("table inet hyperos_b6f51eed"));
         // Guest traffic to every non-global IPv4 range (uplink LAN, other VMs,
@@ -583,6 +663,7 @@ mod tests {
             "4f281e57-3717-40fe-9d90-025f37962bbd",
             NetworkMode::HostOnly,
             8,
+            Some((61_001, 61_001)),
         );
         let ho_rules =
             build_host_only_nft_ruleset(&ho_alloc, ho_alloc.bridge_name.as_deref().unwrap());

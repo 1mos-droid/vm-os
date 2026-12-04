@@ -959,3 +959,163 @@ async fn group_policy_makes_socket_group_accessible() {
     let _ = task.await;
     let _ = fs::remove_dir_all(&base_dir);
 }
+
+#[tokio::test]
+async fn unprivileged_crosvm_allocates_distinct_uids_and_reclaims_on_stop() {
+    let harness = TestHarness::start(HostResources {
+        mem_total_mib: 4096,
+        online_cpus: 4,
+    })
+    .await;
+    let mut c = UnixStream::connect(&harness.socket_path).await.unwrap();
+
+    let vm1 = rpc_call(
+        &mut c,
+        &call(
+            "u1",
+            "create_vm",
+            json!({"name":"vm-one","base_image_id":"alpine-3-21-virtio","vcpu_count":1,
+                   "ram_mib":256,"network_mode":"nat","disposable":false}),
+        ),
+    )
+    .await["result"]["vm_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let vm2 = rpc_call(
+        &mut c,
+        &call(
+            "u2",
+            "create_vm",
+            json!({"name":"vm-two","base_image_id":"alpine-3-21-virtio","vcpu_count":1,
+                   "ram_mib":256,"network_mode":"nat","disposable":false}),
+        ),
+    )
+    .await["result"]["vm_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let _ = rpc_call(&mut c, &call("s1", "start_vm", json!({"vm_id": vm1}))).await;
+    let _ = rpc_call(&mut c, &call("s2", "start_vm", json!({"vm_id": vm2}))).await;
+
+    let spawns: Vec<(String, u32, u32)> = harness
+        .hypervisor
+        .events()
+        .into_iter()
+        .filter_map(|ev| match ev {
+            MockHypervisorEvent::Spawn {
+                vm_id,
+                run_as_uid,
+                run_as_gid,
+                ..
+            } => Some((vm_id, run_as_uid, run_as_gid)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(spawns.len(), 2);
+    assert_eq!(spawns[0].1, 61_000);
+    assert_eq!(spawns[0].2, 61_000);
+    assert_eq!(spawns[1].1, 61_001);
+    assert_eq!(spawns[1].2, 61_001);
+    assert_ne!(spawns[0].1, 0);
+    assert_ne!(spawns[1].1, 0);
+
+    // Both TAP allocations must belong to the matching VM UID/GID.
+    let allocs = harness.network.active_allocations();
+    assert_eq!(allocs.len(), 2);
+    assert_eq!(allocs[0].tap_owner, Some((61_000, 61_000)));
+    assert_eq!(allocs[1].tap_owner, Some((61_001, 61_001)));
+
+    // Stopping vm1 reclaims UID 61000 so the next start reuses it.
+    let _ = rpc_call(&mut c, &call("st1", "stop_vm", json!({"vm_id": vm1}))).await;
+    let _ = rpc_call(&mut c, &call("s3", "start_vm", json!({"vm_id": vm1}))).await;
+    let last_uid = harness
+        .hypervisor
+        .events()
+        .into_iter()
+        .rev()
+        .find_map(|ev| match ev {
+            MockHypervisorEvent::Spawn { run_as_uid, .. } => Some(run_as_uid),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(last_uid, 61_000);
+
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn export_telemetry_writes_valid_jsonl_without_leaking_host_paths() {
+    let harness = TestHarness::start(HostResources {
+        mem_total_mib: 4096,
+        online_cpus: 4,
+    })
+    .await;
+    let mut c = UnixStream::connect(&harness.socket_path).await.unwrap();
+
+    // Unknown VM returns -32001.
+    let missing = rpc_call(
+        &mut c,
+        &call(
+            "t0",
+            "export_telemetry",
+            json!({"vm_id": "00000000-0000-4000-8000-000000000000"}),
+        ),
+    )
+    .await;
+    assert_eq!(missing["error"]["code"], error_code::NOT_FOUND);
+
+    let vm_id = rpc_call(
+        &mut c,
+        &call(
+            "t1",
+            "create_vm",
+            json!({"name":"telemetry-lab","base_image_id":"alpine-3-21-virtio","vcpu_count":1,
+                   "ram_mib":512,"network_mode":"nat","disposable":false}),
+        ),
+    )
+    .await["result"]["vm_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let _ = rpc_call(&mut c, &call("t2", "start_vm", json!({"vm_id": vm_id}))).await;
+
+    let resp = rpc_call(
+        &mut c,
+        &call("t3", "export_telemetry", json!({"vm_id": vm_id})),
+    )
+    .await;
+    let result = &resp["result"];
+    let export_id = result["export_id"].as_str().unwrap();
+    assert_eq!(result["vm_id"], vm_id);
+    assert_eq!(result["records"], 5);
+    assert!(result["bytes"].as_u64().unwrap() > 100);
+    // Response never exposes host filesystem paths.
+    assert!(!resp.to_string().contains("/var/lib/hyperos"));
+    assert!(!resp
+        .to_string()
+        .contains(&harness.storage_dir.display().to_string()));
+
+    let jsonl_path = harness
+        .storage_dir
+        .join("captures")
+        .join(&vm_id)
+        .join(format!("{export_id}.jsonl"));
+    assert!(jsonl_path.is_file());
+    let contents = fs::read_to_string(&jsonl_path).unwrap();
+    let lines: Vec<Value> = contents
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 5);
+    assert_eq!(lines[0]["kind"], "vm_state");
+    assert_eq!(lines[0]["run_as_uid"], 61_000);
+    assert_eq!(lines[1]["kind"], "process_metrics");
+    assert_eq!(lines[2]["kind"], "network_counters");
+    assert_eq!(lines[3]["kind"], "captures");
+    assert_eq!(lines[4]["kind"], "assurance");
+
+    harness.shutdown().await;
+}
