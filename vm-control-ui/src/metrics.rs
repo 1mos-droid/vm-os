@@ -217,13 +217,28 @@ pub fn read_host_metrics(mock_mode: bool, active_mock_ram_mib: u64) -> HostMetri
 }
 
 fn read_zram_metrics(mock_mode: bool, mem_total_kib: u64, active_mock_ram_mib: u64) -> ZramMetrics {
-    if Path::new(ZRAM_MM_STAT_PATH).exists() {
-        if let Ok(mm_stat) = fs::read_to_string(ZRAM_MM_STAT_PATH) {
-            let disksize = fs::read_to_string(ZRAM_DISKSIZE_PATH)
+    read_zram_metrics_in(
+        mock_mode,
+        mem_total_kib,
+        active_mock_ram_mib,
+        Path::new("/sys/block/zram0"),
+    )
+}
+
+fn read_zram_metrics_in(
+    mock_mode: bool,
+    mem_total_kib: u64,
+    active_mock_ram_mib: u64,
+    zram_dir: &Path,
+) -> ZramMetrics {
+    let mm_stat_path = zram_dir.join("mm_stat");
+    if mm_stat_path.exists() {
+        if let Ok(mm_stat) = fs::read_to_string(&mm_stat_path) {
+            let disksize = fs::read_to_string(zram_dir.join("disksize"))
                 .ok()
                 .and_then(|s| s.trim().parse::<u64>().ok())
                 .unwrap_or_else(|| mem_total_kib * 1024 * 65 / 100);
-            let alg = fs::read_to_string(ZRAM_COMP_ALG_PATH)
+            let alg = fs::read_to_string(zram_dir.join("comp_algorithm"))
                 .map(|s| parse_zram_comp_algorithm(&s))
                 .unwrap_or_else(|_| "zstd".to_string());
             if let Ok(parsed) = parse_zram_mm_stat(&mm_stat, disksize, alg) {
@@ -304,13 +319,20 @@ Cached:           280000 kB
 
     #[test]
     fn mock_zram_fallback_uses_65_percent_zstd_profile() {
-        let z = read_zram_metrics(true, 4096 * 1024, 512);
-        assert!(z.available);
-        assert_eq!(z.comp_algorithm, "zstd");
-        if z.simulated {
-            // 65% of 4096 MiB = 2662 MiB
-            assert_eq!(z.disksize_mib(), 4096 * 65 / 100);
-            assert!(z.compression_ratio() > 2.5);
+        let sim = read_zram_metrics_in(true, 4096 * 1024, 512, Path::new("/nonexistent/zram0"));
+        assert!(sim.available);
+        assert!(sim.simulated);
+        assert_eq!(sim.comp_algorithm, "zstd");
+        // 65% of 4096 MiB = 2662 MiB
+        assert_eq!(sim.disksize_mib(), 4096 * 65 / 100);
+        assert!(sim.compression_ratio() > 2.5);
+
+        // Hosts (e.g. Azure CI runners) with active `/sys/block/zram0` report their live algorithm.
+        let live_or_sim = read_zram_metrics(true, 4096 * 1024, 512);
+        assert!(live_or_sim.available);
+        assert!(!live_or_sim.comp_algorithm.is_empty());
+        if live_or_sim.simulated {
+            assert_eq!(live_or_sim.comp_algorithm, "zstd");
         }
     }
 }
