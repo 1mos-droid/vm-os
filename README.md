@@ -123,9 +123,9 @@ flowchart LR
 
 | | |
 | --- | --- |
-| ✅ **Works in code and tests** | VM lifecycle · disposable VMs · snapshots · packet capture · LAN-blocked NAT · non-root GUI access · unprivileged per-VM crosvm (`61000`–`61254`) · FRET/Ogma runtime assurance + UI · read-only telemetry export · verified boot / A/B updater (`dm-verity` + `hyperos-update`) · host wired Ethernet + default-drop firewall · standalone desktop defconfig · Science Lab & Analysis Space guest builders · CI QEMU boot test + IKOS analysis |
-| 🚧 **Built, pending real-hardware test** | Bare-metal UEFI Secure Boot enrollment · end-to-end KVM guest launch on 4 GB hardware · graphical KMS session idle-RAM measurement |
-| 🗺️ **Next** | FRET Kind 2 realizability check · TPM PCR anti-rollback policy · signed release catalog |
+| ✅ **Works in code and tests** | VM lifecycle · disposable VMs · snapshots · packet capture · LAN-blocked NAT · non-root GUI access · unprivileged per-VM crosvm (`61000`–`61254`) · FRET/Ogma runtime assurance + UI · Z3 + Kind 2 Lustre realizability (`host.lus`) · read-only telemetry export · verified boot / A/B updater (`dm-verity`, 1024B `grubenv` fallback, Ed25519 bundle sigs, `min_security_version` / TPM 2.0 PCR policy) · Ed25519 signed release catalog · host wired Ethernet + default-drop firewall · standalone desktop defconfig · Science Lab & Analysis Space guest builders · CI QEMU boot test + IKOS analysis |
+| 🚧 **Built, pending real-hardware test** | Bare-metal UEFI Secure Boot enrollment · hardware TPM 2.0 NV counter provisioning · end-to-end KVM guest launch on 4 GB hardware · graphical KMS session idle-RAM measurement |
+| 🗺️ **Next** | Hardware TPM 2.0 NV index sealing · UEFI UKI signing CI · multi-monitor KMS hotplug |
 
 Full plan and progress: [`docs/REVIEW_FIXES.md`](docs/REVIEW_FIXES.md)
 

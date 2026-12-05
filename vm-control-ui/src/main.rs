@@ -10,6 +10,10 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
 use vm_control_ui::apps::{discover_apps, merge_app_manifest_templates, APPS_DIR};
+use vm_control_ui::catalog::{
+    load_release_catalog_file, merge_catalog_into_store, ReleaseCatalog, DEFAULT_MIN_CATALOG_SEQ,
+    DEFAULT_RELEASE_CATALOG_PATH,
+};
 use vm_control_ui::client::{UnixSocketClient, VmmBackend};
 use vm_control_ui::metrics::read_host_metrics;
 use vm_control_ui::mock::MockVmmBackend;
@@ -33,6 +37,7 @@ struct CliConfig {
     socket_path: PathBuf,
     base_images_dir: PathBuf,
     apps_dir: PathBuf,
+    catalog_path: PathBuf,
     theme: Option<PathBuf>,
 }
 
@@ -43,6 +48,7 @@ impl Default for CliConfig {
             socket_path: PathBuf::from(DEFAULT_SOCKET_PATH),
             base_images_dir: PathBuf::from(BASE_IMAGES_DIR),
             apps_dir: PathBuf::from(APPS_DIR),
+            catalog_path: PathBuf::from(DEFAULT_RELEASE_CATALOG_PATH),
             theme: None,
         }
     }
@@ -102,6 +108,12 @@ fn parse_args() -> Result<Option<CliConfig>, String> {
                     .ok_or_else(|| "--apps-dir requires a directory path argument".to_string())?;
                 cfg.apps_dir = PathBuf::from(path);
             }
+            "--catalog" => {
+                let path = args.next().ok_or_else(|| {
+                    "--catalog requires a release-catalog.json path argument".to_string()
+                })?;
+                cfg.catalog_path = PathBuf::from(path);
+            }
             "--theme" => {
                 let path = args.next().ok_or_else(|| {
                     "--theme requires a JSON theme file path argument".to_string()
@@ -120,6 +132,7 @@ fn parse_args() -> Result<Option<CliConfig>, String> {
                        --socket <PATH>        Unix domain socket path (default: {DEFAULT_SOCKET_PATH})\n\
                        --base-images <DIR>    Base images directory (default: {BASE_IMAGES_DIR})\n\
                        --apps-dir <DIR>       App manifest bundles directory (default: {APPS_DIR})\n\
+                       --catalog <PATH>       Verified release-catalog.json path (default: {DEFAULT_RELEASE_CATALOG_PATH})\n\
                        --theme <PATH>         Load a JSON token theme file (or set HYPEROS_THEME)\n\
                        -h, --help             Print this help message"
                 );
@@ -530,18 +543,32 @@ fn sync_vms_ui(ui: &MainWindow, state: &mut AppState) {
     refresh_metrics_ui(ui, state);
 }
 
+#[cfg(test)]
 fn wire_ui(
     ui: &MainWindow,
     mock_mode: bool,
     backend: Box<dyn VmmBackend>,
     templates: Vec<GuestTemplate>,
 ) -> Rc<RefCell<AppState>> {
+    wire_ui_with_catalog(ui, mock_mode, backend, templates, None)
+}
+
+fn wire_ui_with_catalog(
+    ui: &MainWindow,
+    mock_mode: bool,
+    backend: Box<dyn VmmBackend>,
+    templates: Vec<GuestTemplate>,
+    catalog: Option<&ReleaseCatalog>,
+) -> Rc<RefCell<AppState>> {
     ui.set_mock_mode(mock_mode);
     ui.set_backend_label(SharedString::from(backend.backend_label()));
     ui.set_backend_connected(backend.is_connected());
 
     let installed_ids: Vec<String> = templates.iter().map(|t| t.image_id.clone()).collect();
-    let store_catalog = default_store_catalog(&installed_ids);
+    let mut store_catalog = default_store_catalog(&installed_ids);
+    if let Some(cat) = catalog {
+        merge_catalog_into_store(cat, &mut store_catalog, &installed_ids);
+    }
 
     if let Some(first) = templates.first() {
         ui.set_wizard_template_index(0);
@@ -1193,10 +1220,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             apps.len() - app_templates
         );
     }
+    let (catalog_opt, catalog_warning) = if std::fs::symlink_metadata(&cfg.catalog_path).is_ok() {
+        match load_release_catalog_file(&cfg.catalog_path, DEFAULT_MIN_CATALOG_SEQ) {
+            Ok(cat) => (Some(cat), None),
+            Err(err) => {
+                eprintln!("vm-control-ui: ignoring invalid release catalog: {err}");
+                (None, Some(format!("Release catalog warning: {err}")))
+            }
+        }
+    } else {
+        (None, None)
+    };
+
     let ui = MainWindow::new()?;
     apply_theme_to_ui(&ui, &theme_outcome.theme);
-    let state = wire_ui(&ui, cfg.mock, backend, templates);
-    if let Some(warning) = theme_outcome.warning {
+    let state = wire_ui_with_catalog(&ui, cfg.mock, backend, templates, catalog_opt.as_ref());
+    if let Some(warning) = catalog_warning.or(theme_outcome.warning) {
         if !ui.get_status_is_error() {
             set_status(&ui, warning, true);
         }
@@ -1470,5 +1509,41 @@ mod tests {
             }
         }
         assert!(saw_nat_violated && saw_iso_clean);
+
+        // 9. Signed release catalog merges validated entries into Template Store UI model
+        let cat = vm_control_ui::catalog::parse_release_catalog_str(
+            &serde_json::json!({
+                "schema_version": 1,
+                "catalog_seq": 2,
+                "generated_at": "2026-12-04T22:00:00Z",
+                "guest_images": [{
+                    "image_id": "catalog-lab-v1",
+                    "title": "Catalog Signed Lab",
+                    "summary": "Verified release catalog image.",
+                    "version": "1.0.0",
+                    "sha256": "a".repeat(64),
+                    "download_mb": 128,
+                    "logical_disk_gib": 4,
+                    "recommended_profile": "standard",
+                    "recommended_network": "nat"
+                }],
+                "apps": []
+            })
+            .to_string(),
+            1,
+        )
+        .unwrap();
+        let ui3 = MainWindow::new().expect("third window");
+        let _st3 = wire_ui_with_catalog(
+            &ui3,
+            true,
+            Box::new(MockVmmBackend::with_sample_vms()),
+            default_mock_templates(),
+            Some(&cat),
+        );
+        let has_cat = (0..ui3.get_store_cards().row_count())
+            .filter_map(|i| ui3.get_store_cards().row_data(i))
+            .any(|item| item.image_id == "catalog-lab-v1");
+        assert!(has_cat);
     }
 }

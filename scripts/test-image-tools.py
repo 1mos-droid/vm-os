@@ -247,6 +247,182 @@ print(json.dumps({'jsonrpc': '2.0', 'id': req['id'], 'result': res}))
         self.assertNotEqual(bad.returncode, 0)
         self.assertIn('shared_folders', bad.stderr)
 
+    @unittest.skipUnless(shutil.which('openssl'), 'openssl is needed for Ed25519 signing tests')
+    def test_signed_release_catalog_and_importer_verification(self):
+        cat_tool = REPO / 'scripts/release-catalog.py'
+        keys_dir = self.root / 'keys'
+        subprocess.run([cat_tool, 'keygen', '--out-dir', str(keys_dir)],
+                       capture_output=True, text=True, check=True)
+        priv = keys_dir / 'release-priv.pem'
+        pub = keys_dir / 'release-pub.pem'
+        self.assertTrue(priv.is_file() and pub.is_file())
+        self.assertEqual(priv.stat().st_mode & 0o777, 0o600)
+
+        cat_path = self.root / 'release-catalog.json'
+        subprocess.run(
+            [
+                cat_tool,
+                'build',
+                '--out', str(cat_path),
+                '--seq', '3',
+                '--guest-dir', str(self.source),
+                '--apps-dir', str(REPO / 'guest-images/apps'),
+                '--sign-key', str(priv),
+            ],
+            capture_output=True, text=True, check=True,
+        )
+        sig_path = self.root / 'release-catalog.json.sig'
+        self.assertTrue(sig_path.is_file())
+
+        # Valid verification + monotonic seq enforcement
+        ok = subprocess.run(
+            [cat_tool, 'verify', '--catalog', str(cat_path), '--pubkey', str(pub), '--min-seq', '3'],
+            capture_output=True, text=True, check=True,
+        )
+        self.assertIn('VERIFIED catalog seq=3', ok.stdout)
+
+        # Rollback seq must fail closed
+        rollback = subprocess.run(
+            [cat_tool, 'verify', '--catalog', str(cat_path), '--pubkey', str(pub), '--min-seq', '4'],
+            capture_output=True, text=True,
+        )
+        self.assertNotEqual(rollback.returncode, 0)
+        self.assertIn('rollback', rollback.stderr)
+
+        # Tampered catalog must fail Ed25519 signature check
+        saved = cat_path.read_text()
+        cat_path.write_text(saved.replace('"catalog_seq": 3', '"catalog_seq": 99'))
+        tampered = subprocess.run(
+            [cat_tool, 'verify', '--catalog', str(cat_path), '--pubkey', str(pub)],
+            capture_output=True, text=True,
+        )
+        self.assertNotEqual(tampered.returncode, 0)
+        cat_path.write_text(saved)
+
+        # install-app-manifest.py accepts matching signed app in catalog and rejects modified one
+        installer = REPO / 'scripts/install-app-manifest.py'
+        sample = REPO / 'guest-images/apps/disposable-browser'
+        subprocess.run(
+            [installer, str(sample), '--catalog', str(cat_path), '--pubkey', str(pub), '--dry-run'],
+            capture_output=True, text=True, check=True,
+        )
+        modified_app = self.root / 'disposable-browser'
+        modified_app.mkdir()
+        app_doc = json.loads((sample / 'app-manifest.json').read_text())
+        app_doc['version'] = '9.9.9'
+        (modified_app / 'app-manifest.json').write_text(json.dumps(app_doc))
+        bad_app = subprocess.run(
+            [installer, str(modified_app), '--catalog', str(cat_path), '--pubkey', str(pub), '--dry-run'],
+            capture_output=True, text=True,
+        )
+        self.assertNotEqual(bad_app.returncode, 0)
+        self.assertIn('does not match signed catalog', bad_app.stderr)
+
+        # import-guest-image catalog check accepts matching manifest and rejects mismatched sha256
+        admission.verify_guest_against_catalog(self.manifest, cat_path, pub)
+        mismatched = dict(self.manifest, sha256='0' * 64)
+        with self.assertRaisesRegex(ValueError, 'does not match signed catalog'):
+            admission.verify_guest_against_catalog(mismatched, cat_path, pub)
+
+    @unittest.skipUnless(shutil.which('openssl') and shutil.which('jq'),
+                         'openssl and jq are needed for hyperos-update bundle verification tests')
+    def test_hyperos_update_signature_and_anti_rollback_policy(self):
+        updater = REPO / 'kernel-buildroot/rootfs-overlay/usr/sbin/hyperos-update'
+        ab = subprocess.run(
+            [REPO / 'scripts/build-verity-ab.sh', '--dry-run', '--security-version', '5'],
+            capture_output=True, text=True, check=True,
+        )
+        self.assertIn('security_version: 5', ab.stdout)
+        self.assertIn('1024-byte grubenv', ab.stdout)
+
+        bad_sv = subprocess.run(
+            [REPO / 'scripts/build-verity-ab.sh', '--dry-run', '--security-version', '0'],
+            capture_output=True, text=True,
+        )
+        self.assertNotEqual(bad_sv.returncode, 0)
+
+        # Generate keypair and synthetic A/B update bundle
+        keys_dir = self.root / 'upd-keys'
+        subprocess.run([REPO / 'scripts/release-catalog.py', 'keygen', '--out-dir', str(keys_dir)],
+                       capture_output=True, text=True, check=True)
+        priv = keys_dir / 'release-priv.pem'
+        pub = keys_dir / 'release-pub.pem'
+
+        bundle = self.root / 'bundle'
+        bundle.mkdir()
+        root_bytes = b'verity-erofs-test-block' * 16
+        kernel_bytes = b'bzImage-fixture'
+        initrd_bytes = b'initramfs-fixture'
+        (bundle / 'rootfs-verity.img').write_bytes(root_bytes)
+        (bundle / 'bzImage').write_bytes(kernel_bytes)
+        (bundle / 'initramfs.cpio.zst').write_bytes(initrd_bytes)
+
+        manifest_obj = {
+            'version': '0.3.0',
+            'security_version': 4,
+            'arch': 'x86_64',
+            'root_image': {
+                'file': 'rootfs-verity.img',
+                'sha256': hashlib.sha256(root_bytes).hexdigest(),
+                'size_bytes': len(root_bytes),
+            },
+            'verity': {
+                'algorithm': 'sha256',
+                'root_hash': 'a' * 64,
+                'hash_offset': 4096,
+            },
+            'kernel': {
+                'file': 'bzImage',
+                'sha256': hashlib.sha256(kernel_bytes).hexdigest(),
+            },
+            'initramfs': {
+                'file': 'initramfs.cpio.zst',
+                'sha256': hashlib.sha256(initrd_bytes).hexdigest(),
+            },
+        }
+        manifest_path = bundle / 'update-manifest.json'
+        manifest_path.write_text(json.dumps(manifest_obj, indent=2) + '\n')
+
+        raw_sig = self.root / 'sig.bin'
+        subprocess.run(
+            ['openssl', 'pkeyutl', '-sign', '-inkey', str(priv), '-rawin',
+             '-in', str(manifest_path), '-out', str(raw_sig)],
+            check=True,
+        )
+        b64_sig = subprocess.check_output(['openssl', 'base64', '-A', '-in', str(raw_sig)], text=True).strip()
+        (bundle / 'update-manifest.json.sig').write_text(b64_sig + '\n')
+
+        policy_ok = self.root / 'policy-ok.json'
+        policy_ok.write_text(json.dumps({'schema_version': 1, 'min_security_version': 4}))
+        ok = subprocess.run(
+            [updater, 'verify-bundle', '--pubkey', str(pub), '--require-signature',
+             '--policy-file', str(policy_ok), str(bundle)],
+            capture_output=True, text=True, check=True,
+        )
+        self.assertIn('bundle verified', ok.stdout)
+
+        # Downgrade against min_security_version=5 must fail closed
+        policy_hi = self.root / 'policy-hi.json'
+        policy_hi.write_text(json.dumps({'schema_version': 1, 'min_security_version': 5}))
+        downgrade = subprocess.run(
+            [updater, 'verify-bundle', '--pubkey', str(pub), '--require-signature',
+             '--policy-file', str(policy_hi), str(bundle)],
+            capture_output=True, text=True,
+        )
+        self.assertNotEqual(downgrade.returncode, 0)
+        self.assertIn('anti-rollback violation', downgrade.stderr)
+
+        # Tampered manifest must fail Ed25519 signature verification
+        manifest_obj['version'] = '0.3.1'
+        manifest_path.write_text(json.dumps(manifest_obj, indent=2) + '\n')
+        tampered = subprocess.run(
+            [updater, 'verify-bundle', '--pubkey', str(pub), '--require-signature',
+             '--policy-file', str(policy_ok), str(bundle)],
+            capture_output=True, text=True,
+        )
+        self.assertNotEqual(tampered.returncode, 0)
+        self.assertIn('signature verification failed', tampered.stderr)
+
 
 if __name__ == '__main__':
     unittest.main()

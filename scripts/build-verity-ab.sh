@@ -14,6 +14,8 @@ set -euo pipefail
 IMAGES_DIR="output/images"
 OUT_DIR="output/ab-release"
 VERSION="0.2.0"
+SECURITY_VERSION="1"
+BUNDLE_SIGN_KEY=""
 SIGN_KEY=""
 SIGN_CERT=""
 DRY_RUN=0
@@ -23,6 +25,19 @@ SLOT_B_PARTUUID="48595045-0000-4000-8000-000000000004"
 DATA_PARTUUID="48595045-0000-4000-8000-000000000003"
 ESP_PARTUUID="48595045-0000-4000-8000-000000000001"
 
+write_grubenv_1024() {
+    local dest="$1"
+    shift
+    {
+        printf '# GRUB Environment Block\n'
+        for kv in "$@"; do
+            printf '%s\n' "$kv"
+        done
+        head -c 1024 /dev/zero | tr '\0' '#'
+    } | head -c 1024 > "$dest"
+    [ "$(wc -c < "$dest")" -eq 1024 ] || { echo "ERROR: grubenv size != 1024" >&2; exit 1; }
+}
+
 usage() {
     cat <<EOF
 Usage: $(basename "$0") [OPTIONS]
@@ -30,28 +45,36 @@ Usage: $(basename "$0") [OPTIONS]
 Build a dm-verity verified A/B HyperOS disk image and update bundle (VERIFIED_BOOT.md).
 
 Options:
-  --images-dir <DIR>    Buildroot output/images directory (default: ${IMAGES_DIR})
-  --out-dir <DIR>       Destination directory (default: ${OUT_DIR})
-  --version <VER>       Release version written to update-manifest.json (default: ${VERSION})
-  --sign-key <PEM>      Optional UEFI Secure Boot private key for sbsign (never stored in repo)
-  --sign-cert <CRT>     Optional UEFI Secure Boot certificate for sbsign
-  --dry-run             Validate arguments and print A/B build plan without writing disks
-  -h, --help            Show this help message
+  --images-dir <DIR>          Buildroot output/images directory (default: ${IMAGES_DIR})
+  --out-dir <DIR>             Destination directory (default: ${OUT_DIR})
+  --version <VER>             Release version written to update-manifest.json (default: ${VERSION})
+  --security-version <INT>    Monotonic anti-rollback epoch >= 1 (default: ${SECURITY_VERSION})
+  --bundle-signing-key <PEM>  Optional Ed25519 private key to sign update-manifest.json.sig
+  --sign-key <PEM>            Optional UEFI Secure Boot private key for sbsign (never stored in repo)
+  --sign-cert <CRT>           Optional UEFI Secure Boot certificate for sbsign
+  --dry-run                   Validate arguments and print A/B build plan without writing disks
+  -h, --help                  Show this help message
 EOF
 }
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
-        --images-dir) IMAGES_DIR=$2; shift 2 ;;
-        --out-dir)    OUT_DIR=$2; shift 2 ;;
-        --version)    VERSION=$2; shift 2 ;;
-        --sign-key)   SIGN_KEY=$2; shift 2 ;;
-        --sign-cert)  SIGN_CERT=$2; shift 2 ;;
-        --dry-run)    DRY_RUN=1; shift ;;
-        -h|--help)    usage; exit 0 ;;
-        *)            echo "ERROR: unknown argument: $1" >&2; usage >&2; exit 2 ;;
+        --images-dir)         IMAGES_DIR=$2; shift 2 ;;
+        --out-dir)            OUT_DIR=$2; shift 2 ;;
+        --version)            VERSION=$2; shift 2 ;;
+        --security-version)   SECURITY_VERSION=$2; shift 2 ;;
+        --bundle-signing-key) BUNDLE_SIGN_KEY=$2; shift 2 ;;
+        --sign-key)           SIGN_KEY=$2; shift 2 ;;
+        --sign-cert)          SIGN_CERT=$2; shift 2 ;;
+        --dry-run)            DRY_RUN=1; shift ;;
+        -h|--help)            usage; exit 0 ;;
+        *)                    echo "ERROR: unknown argument: $1" >&2; usage >&2; exit 2 ;;
     esac
 done
+
+case "$SECURITY_VERSION" in
+    ''|*[!0-9]*|0) echo "ERROR: --security-version must be a positive integer (got ${SECURITY_VERSION})" >&2; exit 2 ;;
+esac
 
 if [ -n "$SIGN_KEY" ] || [ -n "$SIGN_CERT" ]; then
     if [ -z "$SIGN_KEY" ] || [ -z "$SIGN_CERT" ]; then
@@ -66,11 +89,13 @@ if [ "$DRY_RUN" -eq 1 ]; then
   images_dir:       ${IMAGES_DIR}
   out_dir:          ${OUT_DIR}
   version:          ${VERSION}
-  esp_partuuid:     ${ESP_PARTUUID} (128 MiB FAT32, HYPEROS_EFI)
+  security_version: ${SECURITY_VERSION}
+  esp_partuuid:     ${ESP_PARTUUID} (128 MiB FAT32, HYPEROS_EFI, 1024-byte grubenv)
   slot_a_partuuid:  ${SLOT_A_PARTUUID} (512 MiB EROFS + dm-verity hash tree)
   slot_b_partuuid:  ${SLOT_B_PARTUUID} (512 MiB standby root slot)
   data_partuuid:    ${DATA_PARTUUID} (512 MiB expandable Btrfs, HYPEROS_DATA)
   uefi_signing:     $([ -n "$SIGN_KEY" ] && echo "enabled (sbsign)" || echo "unsigned development build")
+  bundle_signing:   $([ -n "$BUNDLE_SIGN_KEY" ] && echo "enabled (Ed25519)" || echo "unsigned development bundle")
   outputs:          ${OUT_DIR}/hyperos-ab.img, ${OUT_DIR}/update-bundle/update-manifest.json
 EOF
     exit 0
@@ -81,6 +106,10 @@ for tool in veritysetup genimage mkfs.vfat mcopy sha256sum truncate dd jq; do
 done
 if [ -n "$SIGN_KEY" ]; then
     command -v sbsign >/dev/null 2>&1 || { echo "ERROR: sbsign required when --sign-key is set" >&2; exit 1; }
+fi
+if [ -n "$BUNDLE_SIGN_KEY" ]; then
+    command -v openssl >/dev/null 2>&1 || { echo "ERROR: openssl required when --bundle-signing-key is set" >&2; exit 1; }
+    [ -r "$BUNDLE_SIGN_KEY" ] || { echo "ERROR: unreadable bundle signing key: $BUNDLE_SIGN_KEY" >&2; exit 1; }
 fi
 
 for f in bzImage initramfs.cpio.zst rootfs.erofs data.btrfs boot-hybrid.img grub-hybrid.img efi-part/EFI/BOOT/BOOTX64.EFI; do
@@ -112,7 +141,7 @@ VERITY_TOTAL=$(wc -c < "${WORK}/rootfs-verity.img")
 [ "$VERITY_TOTAL" -le $((512 * 1024 * 1024)) ] \
     || { echo "ERROR: rootfs + verity tree (${VERITY_TOTAL} B) exceeds 512 MiB slot" >&2; exit 1; }
 
-# 2. Prepare signed or development UEFI bootloader and A/B GRUB configuration.
+# 2. Prepare signed or development UEFI bootloader and A/B GRUB configuration + 1024B grubenv.
 mkdir -p "${WORK}/esp/EFI/BOOT" "${WORK}/esp/boot/grub" "${WORK}/esp/boot/slot-a" "${WORK}/esp/boot/slot-b"
 if [ -n "$SIGN_KEY" ]; then
     sbsign --key "$SIGN_KEY" --cert "$SIGN_CERT" \
@@ -124,6 +153,19 @@ fi
 cp "${IMAGES_DIR}/bzImage" "${WORK}/esp/boot/slot-a/bzImage"
 cp "${IMAGES_DIR}/initramfs.cpio.zst" "${WORK}/esp/boot/slot-a/initramfs.cpio.zst"
 
+write_grubenv_1024 "${WORK}/esp/EFI/BOOT/grubenv" \
+    "active_slot=a" \
+    "pending_slot=" \
+    "tries_left=0" \
+    "last_good_slot=a" \
+    "verity_hash_a=${ROOT_HASH}" \
+    "verity_hash_b=" \
+    "verity_offset_a=${ALIGNED_DATA}" \
+    "verity_offset_b=0" \
+    "security_version_a=${SECURITY_VERSION}" \
+    "security_version_b=0" \
+    "min_security_version=${SECURITY_VERSION}"
+
 cat > "${WORK}/esp/EFI/BOOT/hyperos-ab.env" <<EOF
 active_slot=a
 pending_slot=
@@ -133,6 +175,9 @@ verity_hash_a=${ROOT_HASH}
 verity_hash_b=
 verity_offset_a=${ALIGNED_DATA}
 verity_offset_b=0
+security_version_a=${SECURITY_VERSION}
+security_version_b=0
+min_security_version=${SECURITY_VERSION}
 EOF
 
 cat > "${WORK}/esp/boot/grub/grub.cfg" <<EOF
@@ -155,16 +200,32 @@ set verity_hash_b=""
 set verity_offset_a="${ALIGNED_DATA}"
 set verity_offset_b="0"
 
-if [ -f /EFI/BOOT/hyperos-ab.env ]; then
+if [ -f /EFI/BOOT/grubenv ]; then
+    load_env -f /EFI/BOOT/grubenv
+elif [ -f /EFI/BOOT/hyperos-ab.env ]; then
     source /EFI/BOOT/hyperos-ab.env
 fi
 
 set boot_slot="\${active_slot}"
 if [ -n "\${pending_slot}" ]; then
-    if [ "\${tries_left}" != "0" ]; then
+    if [ "\${tries_left}" = "3" ]; then
         set boot_slot="\${pending_slot}"
+        set tries_left=2
+        save_env -f /EFI/BOOT/grubenv tries_left
+    elif [ "\${tries_left}" = "2" ]; then
+        set boot_slot="\${pending_slot}"
+        set tries_left=1
+        save_env -f /EFI/BOOT/grubenv tries_left
+    elif [ "\${tries_left}" = "1" ]; then
+        set boot_slot="\${pending_slot}"
+        set tries_left=0
+        save_env -f /EFI/BOOT/grubenv tries_left
     else
         set boot_slot="\${last_good_slot}"
+        set active_slot="\${last_good_slot}"
+        set pending_slot=""
+        set tries_left=0
+        save_env -f /EFI/BOOT/grubenv active_slot pending_slot tries_left
     fi
 fi
 
@@ -207,6 +268,7 @@ INITRD_SHA=$(sha256sum "${OUT_DIR}/update-bundle/initramfs.cpio.zst" | awk '{pri
 
 jq -n \
     --arg ver "$VERSION" \
+    --argjson sec_ver "$SECURITY_VERSION" \
     --arg root_sha "$ROOT_SHA" \
     --argjson root_size "$VERITY_TOTAL" \
     --arg verity_hash "$ROOT_HASH" \
@@ -215,12 +277,21 @@ jq -n \
     --arg initrd_sha "$INITRD_SHA" \
     '{
         version: $ver,
+        security_version: $sec_ver,
         arch: "x86_64",
         root_image: { file: "rootfs-verity.img", sha256: $root_sha, size_bytes: $root_size },
         verity: { algorithm: "sha256", root_hash: $verity_hash, hash_offset: $hash_offset },
         kernel: { file: "bzImage", sha256: $kernel_sha },
         initramfs: { file: "initramfs.cpio.zst", sha256: $initrd_sha }
     }' > "${OUT_DIR}/update-bundle/update-manifest.json"
+
+if [ -n "$BUNDLE_SIGN_KEY" ]; then
+    openssl pkeyutl -sign -inkey "$BUNDLE_SIGN_KEY" -rawin \
+        -in "${OUT_DIR}/update-bundle/update-manifest.json" \
+        -out "${WORK}/manifest.sig.bin"
+    openssl base64 -A -in "${WORK}/manifest.sig.bin" > "${OUT_DIR}/update-bundle/update-manifest.json.sig"
+    printf '\n' >> "${OUT_DIR}/update-bundle/update-manifest.json.sig"
+fi
 
 # 4. Generate 4-partition hybrid A/B disk image using genimage.
 cp "${IMAGES_DIR}/boot-hybrid.img" "${WORK}/boot-hybrid.img"
@@ -235,6 +306,7 @@ image efi-ab.vfat {
         extraargs = "-F 32"
         file EFI/BOOT/BOOTX64.EFI { image = "esp/EFI/BOOT/BOOTX64.EFI" }
         file EFI/BOOT/grub.cfg { image = "esp/EFI/BOOT/grub.cfg" }
+        file EFI/BOOT/grubenv { image = "esp/EFI/BOOT/grubenv" }
         file EFI/BOOT/hyperos-ab.env { image = "esp/EFI/BOOT/hyperos-ab.env" }
         file boot/grub/grub.cfg { image = "esp/boot/grub/grub.cfg" }
         file boot/slot-a/bzImage { image = "esp/boot/slot-a/bzImage" }
