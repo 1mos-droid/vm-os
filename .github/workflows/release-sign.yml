@@ -1,0 +1,242 @@
+name: Sign Verified A/B Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_run_id:
+        description: "GitHub Actions run ID of a completed 'Build HyperOS' workflow run on main"
+        required: true
+        type: string
+      release_version:
+        description: "Release version embedded in update-manifest.json and UKI .osrel"
+        required: false
+        default: "0.2.0"
+        type: string
+      security_version:
+        description: "Monotonic anti-rollback security_version epoch (>= 1)"
+        required: false
+        default: "1"
+        type: string
+      catalog_seq:
+        description: "Monotonic release-catalog.json sequence number (>= 1)"
+        required: false
+        default: "1"
+        type: string
+      allow_ephemeral_dev_keys:
+        description: "Generate clearly labeled DEV-ONLY ephemeral keys when signing secrets are not configured"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: hyperos-release-sign-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  sign-ab-release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate workflow inputs
+        env:
+          SOURCE_RUN_ID: ${{ inputs.source_run_id }}
+          RELEASE_VERSION: ${{ inputs.release_version }}
+          SECURITY_VERSION: ${{ inputs.security_version }}
+          CATALOG_SEQ: ${{ inputs.catalog_seq }}
+        run: |
+          set -euo pipefail
+          case "$SOURCE_RUN_ID" in
+            ''|*[!0-9]*) echo "ERROR: source_run_id must be numeric" >&2; exit 1 ;;
+          esac
+          case "$SECURITY_VERSION" in
+            ''|*[!0-9]*|0) echo "ERROR: security_version must be a positive integer" >&2; exit 1 ;;
+          esac
+          case "$CATALOG_SEQ" in
+            ''|*[!0-9]*|0) echo "ERROR: catalog_seq must be a positive integer" >&2; exit 1 ;;
+          esac
+          printf '%s\n' "$RELEASE_VERSION" | grep -Eq '^[0-9A-Za-z][0-9A-Za-z._+-]{0,31}$' || {
+            echo "ERROR: release_version contains invalid characters" >&2
+            exit 1
+          }
+
+      - name: Install verified-boot, UKI, and signing tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            binutils \
+            btrfs-progs \
+            cryptsetup-bin \
+            dosfstools \
+            genimage \
+            jq \
+            mtools \
+            openssl \
+            python3 \
+            sbsigntool \
+            systemd-boot-efi
+
+      - name: Download Build HyperOS artifact from source_run_id
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_RUN_ID: ${{ inputs.source_run_id }}
+        run: |
+          set -euo pipefail
+          mkdir -p source-artifact
+          gh run download "$SOURCE_RUN_ID" \
+            -R "${GITHUB_REPOSITORY}" \
+            -p 'hyperos-x86_64-hybrid-*' \
+            -D source-artifact
+
+          # Locate extracted images directory (handles nested artifact name folder).
+          IMAGES_DIR=$(find source-artifact -type f -name rootfs.erofs -printf '%h\n' | head -n 1)
+          test -n "$IMAGES_DIR"
+          echo "IMAGES_DIR=${IMAGES_DIR}" >> "$GITHUB_ENV"
+
+          # Backwards-compatible fallback when signing an older Build HyperOS run
+          # that did not yet upload boot-hybrid.img, grub-hybrid.img, or data.btrfs.
+          if [ ! -s "${IMAGES_DIR}/boot-hybrid.img" ] && [ -s "${IMAGES_DIR}/hyperos.img" ]; then
+            dd if="${IMAGES_DIR}/hyperos.img" of="${IMAGES_DIR}/boot-hybrid.img" bs=512 count=1 status=none
+          fi
+          if [ ! -s "${IMAGES_DIR}/grub-hybrid.img" ] && [ -s "${IMAGES_DIR}/hyperos.img" ]; then
+            dd if="${IMAGES_DIR}/hyperos.img" of="${IMAGES_DIR}/grub-hybrid.img" bs=1M skip=1 count=1 status=none
+          fi
+          if [ ! -s "${IMAGES_DIR}/data.btrfs" ]; then
+            truncate -s 512M "${IMAGES_DIR}/data.btrfs"
+            mkfs.btrfs -q -L HYPEROS_DATA "${IMAGES_DIR}/data.btrfs"
+          fi
+          ls -lh "$IMAGES_DIR"
+
+      - name: Materialize isolated signing keys (fail closed unless dev keys explicitly allowed)
+        env:
+          UEFI_SIGN_KEY_PEM: ${{ secrets.UEFI_SIGN_KEY_PEM }}
+          UEFI_SIGN_CERT_PEM: ${{ secrets.UEFI_SIGN_CERT_PEM }}
+          CATALOG_ED25519_PRIV_PEM: ${{ secrets.CATALOG_ED25519_PRIV_PEM }}
+          ALLOW_EPHEMERAL_DEV_KEYS: ${{ inputs.allow_ephemeral_dev_keys }}
+        run: |
+          set -euo pipefail
+          KEY_DIR="${RUNNER_TEMP}/hyperos-signing-keys"
+          PUB_DIR="${GITHUB_WORKSPACE}/signed-release/keys"
+          mkdir -p "$KEY_DIR" "$PUB_DIR"
+          chmod 700 "$KEY_DIR"
+          echo "KEY_DIR=${KEY_DIR}" >> "$GITHUB_ENV"
+
+          if [ -n "$UEFI_SIGN_KEY_PEM" ] && [ -n "$UEFI_SIGN_CERT_PEM" ] && [ -n "$CATALOG_ED25519_PRIV_PEM" ]; then
+            printf '%s\n' "$UEFI_SIGN_KEY_PEM" > "${KEY_DIR}/uefi.key"
+            printf '%s\n' "$UEFI_SIGN_CERT_PEM" > "${KEY_DIR}/uefi.crt"
+            printf '%s\n' "$CATALOG_ED25519_PRIV_PEM" > "${KEY_DIR}/release-ed25519.key"
+            chmod 600 "${KEY_DIR}/uefi.key" "${KEY_DIR}/release-ed25519.key"
+            openssl pkey -in "${KEY_DIR}/release-ed25519.key" -pubout -out "${PUB_DIR}/release-ed25519.pub"
+            cp "${KEY_DIR}/uefi.crt" "${PUB_DIR}/uefi-db.crt"
+            echo "KEY_PROVENANCE=production-secrets" >> "$GITHUB_ENV"
+          elif [ "$ALLOW_EPHEMERAL_DEV_KEYS" = "true" ]; then
+            echo "::warning::Generating EPHEMERAL DEV-ONLY signing keys — NOT FOR PRODUCTION DISTRIBUTION"
+            openssl req -newkey rsa:4096 -nodes -keyout "${KEY_DIR}/uefi.key" \
+              -new -x509 -sha256 -days 30 \
+              -subj "/CN=HyperOS DEV-ONLY Ephemeral UEFI DB/" \
+              -out "${KEY_DIR}/uefi.crt"
+            python3 scripts/release-catalog.py keygen --out-dir "$KEY_DIR" --force
+            mv "${KEY_DIR}/catalog.key" "${KEY_DIR}/release-ed25519.key"
+            cp "${KEY_DIR}/catalog.pub" "${PUB_DIR}/release-ed25519.pub"
+            cp "${KEY_DIR}/uefi.crt" "${PUB_DIR}/uefi-db.crt"
+            chmod 600 "${KEY_DIR}/uefi.key" "${KEY_DIR}/release-ed25519.key"
+            cat > "${PUB_DIR}/DEV-ONLY-KEYS.txt" <<'EOF'
+          These public keys were generated ephemerally inside GitHub Actions with
+          allow_ephemeral_dev_keys=true. Do NOT trust them for production deployments.
+          EOF
+            echo "KEY_PROVENANCE=dev-ephemeral" >> "$GITHUB_ENV"
+          else
+            echo "ERROR: Missing signing secrets (UEFI_SIGN_KEY_PEM, UEFI_SIGN_CERT_PEM, CATALOG_ED25519_PRIV_PEM)." >&2
+            echo "Configure repository/environment secrets or explicitly set allow_ephemeral_dev_keys=true for a dry-run test." >&2
+            exit 1
+          fi
+
+      - name: Build signed dm-verity A/B image, UEFI UKI, and Ed25519 update bundle
+        env:
+          RELEASE_VERSION: ${{ inputs.release_version }}
+          SECURITY_VERSION: ${{ inputs.security_version }}
+        run: |
+          set -euo pipefail
+          EFI_STUB=$(find /usr/lib/systemd/boot/efi -maxdepth 1 -name 'linuxx64.efi.stub' | head -n 1)
+          test -r "$EFI_STUB"
+
+          bash scripts/build-verity-ab.sh \
+            --images-dir "$IMAGES_DIR" \
+            --out-dir signed-release \
+            --version "$RELEASE_VERSION" \
+            --security-version "$SECURITY_VERSION" \
+            --build-uki \
+            --efi-stub "$EFI_STUB" \
+            --sign-key "${KEY_DIR}/uefi.key" \
+            --sign-cert "${KEY_DIR}/uefi.crt" \
+            --bundle-signing-key "${KEY_DIR}/release-ed25519.key"
+
+      - name: Build and sign release-catalog.json
+        env:
+          CATALOG_SEQ: ${{ inputs.catalog_seq }}
+        run: |
+          set -euo pipefail
+          python3 scripts/release-catalog.py build \
+            --out signed-release/release-catalog.json \
+            --seq "$CATALOG_SEQ" \
+            --os-manifest signed-release/update-bundle/update-manifest.json \
+            --apps-dir guest-images/apps \
+            --sign-key "${KEY_DIR}/release-ed25519.key"
+
+      - name: Verify signed UKI, A/B update bundle, and release catalog
+        env:
+          CATALOG_SEQ: ${{ inputs.catalog_seq }}
+        run: |
+          set -euo pipefail
+          sbverify --cert signed-release/keys/uefi-db.crt signed-release/update-bundle/hyperos-slot-a.efi
+
+          VERIFY_TMP=$(mktemp -d)
+          trap 'rm -rf "$VERIFY_TMP"' EXIT
+          sh kernel-buildroot/rootfs-overlay/usr/sbin/hyperos-update \
+            verify-bundle signed-release/update-bundle \
+            --pubkey "${GITHUB_WORKSPACE}/signed-release/keys/release-ed25519.pub" \
+            --policy-file "${VERIFY_TMP}/rollback-policy.json" \
+            --require-signature
+
+          python3 scripts/release-catalog.py verify \
+            --catalog signed-release/release-catalog.json \
+            --pubkey signed-release/keys/release-ed25519.pub \
+            --min-seq "$CATALOG_SEQ"
+
+          (cd signed-release && sha256sum \
+            hyperos-ab.img \
+            release-catalog.json \
+            release-catalog.json.sig \
+            update-bundle/update-manifest.json \
+            update-bundle/update-manifest.json.sig \
+            update-bundle/hyperos-slot-a.efi \
+            keys/uefi-db.crt \
+            keys/release-ed25519.pub > SHA256SUMS)
+          cat signed-release/SHA256SUMS
+
+      - name: Shred private signing keys
+        if: always()
+        run: |
+          if [ -n "${KEY_DIR:-}" ] && [ -d "$KEY_DIR" ]; then
+            find "$KEY_DIR" -type f -exec shred -u {} + 2>/dev/null || rm -rf "$KEY_DIR"
+            rm -rf "$KEY_DIR"
+          fi
+
+      - name: Upload signed A/B release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: hyperos-signed-ab-release-${{ inputs.release_version }}-${{ env.KEY_PROVENANCE }}-${{ github.run_id }}
+          if-no-files-found: error
+          compression-level: 1
+          path: |
+            signed-release/hyperos-ab.img
+            signed-release/release-catalog.json
+            signed-release/release-catalog.json.sig
+            signed-release/SHA256SUMS
+            signed-release/keys/
+            signed-release/update-bundle/

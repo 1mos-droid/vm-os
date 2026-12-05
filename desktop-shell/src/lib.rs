@@ -3,6 +3,7 @@
 pub mod action_deck;
 pub mod apps;
 pub mod compositor;
+pub mod display_layout;
 pub mod framebuffer;
 #[cfg(feature = "kms-direct")]
 pub mod kms;

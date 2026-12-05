@@ -1,0 +1,6 @@
+config BR2_PACKAGE_HYPEROS_TPM_NV
+	bool "hyperos-tpm-nv"
+	help
+	  Minimal zero-dependency C99 utility for reading, initializing, and
+	  advancing the HyperOS TPM 2.0 NV monotonic anti-rollback counter
+	  (0x01400001) directly over /dev/tpmrm0.

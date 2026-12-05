@@ -91,6 +91,79 @@ pub fn copy_xrgb8888_to_dumb_buffer(
     Ok(())
 }
 
+/// Copy a `(x_offset, y_offset, dst_width, dst_height)` sub-rectangle from a unified
+/// multi-monitor `src` canvas into an output's mapped DRM dumb buffer obeying row `pitch`.
+///
+/// Any destination pixel falling outside `(src_width, src_height)` is filled with
+/// [`Xrgb8888Pixel::background()`] so heterogeneous monitor heights and mirror modes
+/// never panic or expose stale scanout memory.
+#[allow(clippy::too_many_arguments)]
+pub fn copy_subrect_xrgb8888_to_dumb_buffer(
+    src: &[Xrgb8888Pixel],
+    src_width: usize,
+    src_height: usize,
+    x_offset: usize,
+    y_offset: usize,
+    dst_width: usize,
+    dst_height: usize,
+    dst: &mut [u8],
+    pitch: usize,
+) -> Result<(), String> {
+    let row_bytes = dst_width
+        .checked_mul(4)
+        .ok_or_else(|| "output framebuffer width overflow".to_string())?;
+    if pitch < row_bytes {
+        return Err(format!(
+            "DRM dumb buffer pitch {pitch} is smaller than row byte width {row_bytes}"
+        ));
+    }
+    let needed_src = src_width
+        .checked_mul(src_height)
+        .ok_or_else(|| "source canvas dimensions overflow".to_string())?;
+    if src.len() < needed_src {
+        return Err(format!(
+            "source pixel buffer len {} < required {}",
+            src.len(),
+            needed_src
+        ));
+    }
+    let needed_dst = pitch
+        .checked_mul(dst_height)
+        .ok_or_else(|| "DRM dumb buffer pitch * height overflow".to_string())?;
+    if dst.len() < needed_dst {
+        return Err(format!(
+            "DRM dumb buffer mapping len {} < required {}",
+            dst.len(),
+            needed_dst
+        ));
+    }
+
+    let bg_bytes = Xrgb8888Pixel::background().0.to_ne_bytes();
+    for row in 0..dst_height {
+        let dst_row = &mut dst[row * pitch..row * pitch + row_bytes];
+        let src_y = y_offset.saturating_add(row);
+        if src_y >= src_height || x_offset >= src_width {
+            for col in 0..dst_width {
+                let off = col * 4;
+                dst_row[off..off + 4].copy_from_slice(&bg_bytes);
+            }
+            continue;
+        }
+        let copy_cols = dst_width.min(src_width - x_offset);
+        let src_row_start = src_y * src_width + x_offset;
+        let src_slice = &src[src_row_start..src_row_start + copy_cols];
+        for (col, px) in src_slice.iter().enumerate() {
+            let off = col * 4;
+            dst_row[off..off + 4].copy_from_slice(&px.0.to_ne_bytes());
+        }
+        for col in copy_cols..dst_width {
+            let off = col * 4;
+            dst_row[off..off + 4].copy_from_slice(&bg_bytes);
+        }
+    }
+    Ok(())
+}
+
 /// Draw a crisp software pointer arrow (dark outline + bright fill) onto `fb`.
 pub fn draw_software_cursor(
     fb: &mut [Xrgb8888Pixel],
@@ -625,5 +698,31 @@ mod tests {
         assert_eq!(vt_switch_target(60, true, true), Some(2));
         assert_eq!(vt_switch_target(60, true, false), None);
         assert_eq!(vt_switch_target(88, true, true), Some(12));
+    }
+
+    #[test]
+    fn subrect_blit_extracts_secondary_monitor_and_pads_overflow_with_background() {
+        // 4x2 unified canvas representing two 2x2 monitors side by side.
+        let src: Vec<Xrgb8888Pixel> = (0u8..8)
+            .map(|i| Xrgb8888Pixel::from_rgb(i + 1, i + 10, i + 20))
+            .collect();
+
+        // Right monitor viewport at x_offset=2, y_offset=0, 2x2 with 12-byte pitch.
+        let mut right_dst = vec![0xEEu8; 24];
+        copy_subrect_xrgb8888_to_dumb_buffer(&src, 4, 2, 2, 0, 2, 2, &mut right_dst, 12).unwrap();
+        assert_eq!(&right_dst[0..4], &src[2].0.to_ne_bytes());
+        assert_eq!(&right_dst[4..8], &src[3].0.to_ne_bytes());
+        assert_eq!(&right_dst[8..12], &[0xEE; 4]);
+        assert_eq!(&right_dst[12..16], &src[6].0.to_ne_bytes());
+        assert_eq!(&right_dst[16..20], &src[7].0.to_ne_bytes());
+
+        // Viewport extending past source height/width fills out-of-bounds pixels with background.
+        let mut tall_dst = vec![0u8; 3 * 12];
+        copy_subrect_xrgb8888_to_dumb_buffer(&src, 4, 2, 3, 1, 2, 2, &mut tall_dst, 12).unwrap();
+        let bg = Xrgb8888Pixel::background().0.to_ne_bytes();
+        assert_eq!(&tall_dst[0..4], &src[7].0.to_ne_bytes());
+        assert_eq!(&tall_dst[4..8], &bg);
+        assert_eq!(&tall_dst[12..16], &bg);
+        assert_eq!(&tall_dst[16..20], &bg);
     }
 }

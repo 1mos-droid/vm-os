@@ -264,6 +264,63 @@ impl HyperShellState {
         count
     }
 
+    /// Update logical output bounds after a DRM/KMS monitor hotplug event,
+    /// reflowing magnetically snapped windows and clamping floating windows into view.
+    pub fn resize_output(&mut self, output_w: i32, output_h: i32) {
+        let w = output_w.max(320);
+        let h = output_h.max(240);
+        if self.output_size == (w, h) {
+            return;
+        }
+        self.output_size = (w, h);
+        let mode = Mode {
+            size: (w, h).into(),
+            refresh: 60_000,
+        };
+        self.output
+            .change_current_state(Some(mode), None, None, Some((0, 0).into()));
+        self.output.set_preferred(mode);
+
+        let min_y = TOP_RAIL_HEIGHT_PX + TILE_GAP_PX;
+        let max_w = (w - TILE_GAP_PX * 2).max(200);
+        let max_h = (h - min_y - TILE_GAP_PX).max(160);
+
+        let ids: Vec<u64> = self.windows.keys().copied().collect();
+        for id in ids {
+            let new_rect = {
+                let Some(meta) = self.windows.get_mut(&id) else {
+                    continue;
+                };
+                if let Some(zone) = meta.snap_zone {
+                    meta.rect = zone.target_rect(w, h);
+                } else {
+                    let rw = meta.rect.w.clamp(200, max_w);
+                    let rh = meta.rect.h.clamp(160, max_h);
+                    let rx = meta
+                        .rect
+                        .x
+                        .clamp(TILE_GAP_PX, (w - rw - TILE_GAP_PX).max(TILE_GAP_PX));
+                    let ry = meta.rect.y.clamp(min_y, (h - rh - TILE_GAP_PX).max(min_y));
+                    meta.rect = Rect::new(rx, ry, rw, rh);
+                }
+                meta.rect
+            };
+            if let Some(win) = self.surface_to_id.get(&id).cloned() {
+                if let Some(toplevel) = win.toplevel() {
+                    toplevel.with_pending_state(|st| {
+                        st.size = Some(Size::<i32, Logical>::from((new_rect.w, new_rect.h)));
+                    });
+                    toplevel.send_configure();
+                }
+                self.space.map_element(
+                    win,
+                    Point::<i32, Logical>::from((new_rect.x, new_rect.y)),
+                    false,
+                );
+            }
+        }
+    }
+
     /// Toggle the `Super`-key Action Deck overlay.
     pub fn handle_super_key(&mut self) -> bool {
         self.action_deck.toggle()
@@ -727,5 +784,52 @@ mod tests {
 
         drop(listener);
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn resize_output_reflows_snapped_and_clamps_floating_windows() {
+        let (_display, mut state) = HyperShellState::new(1920, 1080).unwrap();
+        let snapped_id = state.register_managed_window(
+            "Snapped",
+            "app.snapped",
+            WindowOrigin::Host,
+            Rect::new(40, 80, 600, 400),
+            None,
+        );
+        let floating_id = state.register_managed_window(
+            "Floating",
+            "app.floating",
+            WindowOrigin::Host,
+            Rect::new(1500, 800, 500, 300),
+            None,
+        );
+
+        let t0 = Instant::now();
+        state.snap_window(snapped_id, SnapZone::RightHalf, t0);
+        state.tick_transitions(t0 + Duration::from_millis(250));
+        assert_eq!(
+            state.windows[&snapped_id].rect,
+            SnapZone::RightHalf.target_rect(1920, 1080)
+        );
+
+        // Hotplug expands to dual-monitor 3840x1080 canvas.
+        state.resize_output(3840, 1080);
+        assert_eq!(state.output_size, (3840, 1080));
+        assert_eq!(
+            state.windows[&snapped_id].rect,
+            SnapZone::RightHalf.target_rect(3840, 1080)
+        );
+
+        // Unplug shrinks back to 1280x720: floating window must clamp inside visible bounds.
+        state.resize_output(1280, 720);
+        assert_eq!(state.output_size, (1280, 720));
+        assert_eq!(
+            state.windows[&snapped_id].rect,
+            SnapZone::RightHalf.target_rect(1280, 720)
+        );
+        let f_rect = state.windows[&floating_id].rect;
+        assert!(f_rect.x + f_rect.w <= 1280);
+        assert!(f_rect.y + f_rect.h <= 720);
+        assert!(f_rect.y >= TOP_RAIL_HEIGHT_PX + TILE_GAP_PX);
     }
 }

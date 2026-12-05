@@ -4,8 +4,12 @@
 //! buffers with a software cursor overlay and drives Wayland client dispatch, compositor
 //! animations, and input events through a single `calloop` event loop.
 
+use crate::display_layout::{
+    plan_display_layout, reconcile_layout, ConnectorDescriptor, DisplayArrangement,
+    DisplayLayoutPlan,
+};
 use crate::framebuffer::{
-    copy_xrgb8888_to_dumb_buffer, draw_software_cursor, is_super_keycode,
+    copy_subrect_xrgb8888_to_dumb_buffer, draw_software_cursor, is_super_keycode,
     linux_keycode_to_slint_key, vt_switch_target, Xrgb8888Pixel,
 };
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType, TargetPixel};
@@ -18,7 +22,7 @@ use smithay::backend::input::{
     MouseButton, PointerAxisEvent, PointerButtonEvent, PointerMotionEvent,
 };
 use smithay::backend::libinput::LibinputInputBackend;
-use smithay::backend::udev::{all_gpus, UdevBackend};
+use smithay::backend::udev::{all_gpus, UdevBackend, UdevEvent};
 use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay::reexports::calloop::EventLoop;
 use smithay::reexports::drm::buffer::Buffer as _;
@@ -30,6 +34,7 @@ use smithay::reexports::input::{Libinput, LibinputInterface};
 use smithay::reexports::rustix::fs::OFlags;
 use smithay::utils::DeviceFd;
 use std::cell::RefCell;
+use std::collections::HashMap;
 #[cfg(feature = "kms")]
 use std::os::fd::AsFd;
 use std::os::fd::OwnedFd;
@@ -192,17 +197,31 @@ struct DumbSlot {
     buf: DumbBuffer,
 }
 
-/// Double-buffered DRM/KMS dumb-buffer scanout display.
-struct KmsDisplay {
-    drm: DrmDeviceFd,
+struct KmsOutput {
+    name: String,
     connector: connector::Handle,
     crtc: crtc::Handle,
     mode: Mode,
+    x: u32,
+    y: u32,
     width: u32,
     height: u32,
     slots: [DumbSlot; 2],
     front_idx: usize,
     needs_modeset: bool,
+}
+
+struct HotplugOutcome {
+    outputs_changed: bool,
+    new_canvas_size: Option<(u32, u32)>,
+}
+
+/// Multi-monitor double-buffered DRM/KMS dumb-buffer scanout display.
+struct KmsDisplay {
+    drm: DrmDeviceFd,
+    arrangement: DisplayArrangement,
+    plan: DisplayLayoutPlan,
+    outputs: Vec<KmsOutput>,
     active: bool,
 }
 
@@ -237,90 +256,153 @@ impl KmsDisplay {
     fn try_open_card(session: &mut SessionManager, path: &Path) -> Result<Self, String> {
         let fd = session.open_drm_device(path)?;
         let drm = DrmDeviceFd::new(DeviceFd::from(fd));
-        let (connector, crtc, mode) = find_connected_output(&drm)?;
-        let (mode_w, mode_h) = mode.size();
-        let width = u32::from(mode_w);
-        let height = u32::from(mode_h);
-        let slots = allocate_double_buffers(&drm, width, height)?;
+        let arrangement = DisplayArrangement::from_env();
+        let (plan, outputs) = probe_and_allocate_outputs(&drm, arrangement, false)?;
+        let names: Vec<&str> = outputs.iter().map(|o| o.name.as_str()).collect();
+        eprintln!(
+            "desktop-shell: DRM initialized {}x{} across {} output(s): [{}]",
+            plan.canvas_width,
+            plan.canvas_height,
+            outputs.len(),
+            names.join(", ")
+        );
 
         Ok(Self {
             drm,
-            connector,
-            crtc,
-            mode,
-            width,
-            height,
-            slots,
-            front_idx: 0,
-            needs_modeset: true,
+            arrangement,
+            plan,
+            outputs,
             active: session.active,
         })
+    }
+
+    fn canvas_size(&self) -> (u32, u32) {
+        (self.plan.canvas_width, self.plan.canvas_height)
     }
 
     #[cfg(feature = "kms")]
     fn set_active(&mut self, active: bool) {
         self.active = active;
         if active {
-            self.needs_modeset = true;
+            for out in &mut self.outputs {
+                out.needs_modeset = true;
+            }
         }
+    }
+
+    fn destroy_outputs(drm: &DrmDeviceFd, outputs: Vec<KmsOutput>) {
+        for out in outputs {
+            for slot in &out.slots {
+                let _ = drm.destroy_framebuffer(slot.fb);
+                let _ = drm.destroy_dumb_buffer(slot.buf);
+            }
+        }
+    }
+
+    /// Re-probe DRM connectors after a udev hotplug notification and rebuild output
+    /// dumb buffers when monitors are attached, detached, or change preferred mode.
+    fn reconcile_hotplug(&mut self) -> Result<HotplugOutcome, String> {
+        let probed = match probe_connected_layout(&self.drm, self.arrangement, true) {
+            Ok(p) => p,
+            Err(err) => {
+                eprintln!(
+                    "desktop-shell: DRM hotplug probe yielded no active outputs (retaining current state): {err}"
+                );
+                return Ok(HotplugOutcome {
+                    outputs_changed: false,
+                    new_canvas_size: None,
+                });
+            }
+        };
+
+        let diff = reconcile_layout(&self.plan, &probed.plan);
+        if !diff.topology_changed {
+            return Ok(HotplugOutcome {
+                outputs_changed: false,
+                new_canvas_size: None,
+            });
+        }
+
+        let new_outputs = allocate_planned_outputs(&self.drm, &probed)?;
+        let old_outputs = std::mem::replace(&mut self.outputs, new_outputs);
+        Self::destroy_outputs(&self.drm, old_outputs);
+
+        let new_size = (probed.plan.canvas_width, probed.plan.canvas_height);
+        self.plan = probed.plan;
+
+        eprintln!(
+            "desktop-shell: DRM hotplug reconciled -> {}x{} (added=[{}], removed=[{}])",
+            new_size.0,
+            new_size.1,
+            diff.added.join(", "),
+            diff.removed.join(", ")
+        );
+
+        Ok(HotplugOutcome {
+            outputs_changed: true,
+            new_canvas_size: diff.canvas_changed.then_some(new_size),
+        })
     }
 
     fn present(&mut self, pixels: &[Xrgb8888Pixel]) -> Result<(), String> {
         if !self.active {
             return Ok(());
         }
-        let back_idx = 1 - self.front_idx;
-        let width = self.width as usize;
-        let height = self.height as usize;
+        let canvas_w = self.plan.canvas_width as usize;
+        let canvas_h = self.plan.canvas_height as usize;
 
-        {
-            let back = &mut self.slots[back_idx];
-            let pitch = back.buf.pitch() as usize;
-            let mut mapping = self
-                .drm
-                .map_dumb_buffer(&mut back.buf)
-                .map_err(|e| format!("DRM map_dumb_buffer failed: {e}"))?;
-            copy_xrgb8888_to_dumb_buffer(pixels, width, height, mapping.as_mut(), pitch)?;
-        }
+        for out in &mut self.outputs {
+            let back_idx = 1 - out.front_idx;
+            let out_w = out.width as usize;
+            let out_h = out.height as usize;
 
-        let fb = self.slots[back_idx].fb;
-        if self.needs_modeset {
-            self.drm
-                .set_crtc(
-                    self.crtc,
-                    Some(fb),
-                    (0, 0),
-                    &[self.connector],
-                    Some(self.mode),
-                )
-                .map_err(|e| format!("DRM set_crtc failed: {e}"))?;
-            self.needs_modeset = false;
-            self.front_idx = back_idx;
-            return Ok(());
-        }
-
-        match self
-            .drm
-            .page_flip(self.crtc, fb, PageFlipFlags::empty(), None)
-        {
-            Ok(()) => {
-                self.front_idx = back_idx;
+            {
+                let back = &mut out.slots[back_idx];
+                let pitch = back.buf.pitch() as usize;
+                let mut mapping = self
+                    .drm
+                    .map_dumb_buffer(&mut back.buf)
+                    .map_err(|e| format!("DRM map_dumb_buffer ({}) failed: {e}", out.name))?;
+                copy_subrect_xrgb8888_to_dumb_buffer(
+                    pixels,
+                    canvas_w,
+                    canvas_h,
+                    out.x as usize,
+                    out.y as usize,
+                    out_w,
+                    out_h,
+                    mapping.as_mut(),
+                    pitch,
+                )?;
             }
-            Err(err) if err.raw_os_error() == Some(EBUSY_ERRNO) => {
-                // Previous flip still queued; next tick will present the latest framebuffer.
-            }
-            Err(_) => {
-                // SimpleDRM or legacy drivers without async page-flip fall back to set_crtc.
+
+            let fb = out.slots[back_idx].fb;
+            if out.needs_modeset {
                 self.drm
-                    .set_crtc(
-                        self.crtc,
-                        Some(fb),
-                        (0, 0),
-                        &[self.connector],
-                        Some(self.mode),
-                    )
-                    .map_err(|e| format!("DRM set_crtc fallback failed: {e}"))?;
-                self.front_idx = back_idx;
+                    .set_crtc(out.crtc, Some(fb), (0, 0), &[out.connector], Some(out.mode))
+                    .map_err(|e| format!("DRM set_crtc ({}) failed: {e}", out.name))?;
+                out.needs_modeset = false;
+                out.front_idx = back_idx;
+                continue;
+            }
+
+            match self
+                .drm
+                .page_flip(out.crtc, fb, PageFlipFlags::empty(), None)
+            {
+                Ok(()) => {
+                    out.front_idx = back_idx;
+                }
+                Err(err) if err.raw_os_error() == Some(EBUSY_ERRNO) => {
+                    // Previous flip still queued; next tick will present the latest framebuffer.
+                }
+                Err(_) => {
+                    // SimpleDRM or legacy drivers without async page-flip fall back to set_crtc.
+                    self.drm
+                        .set_crtc(out.crtc, Some(fb), (0, 0), &[out.connector], Some(out.mode))
+                        .map_err(|e| format!("DRM set_crtc fallback ({}) failed: {e}", out.name))?;
+                    out.front_idx = back_idx;
+                }
             }
         }
         Ok(())
@@ -329,73 +411,167 @@ impl KmsDisplay {
 
 impl Drop for KmsDisplay {
     fn drop(&mut self) {
-        // Replace slots cleanly using dummy handles is not possible without Option,
-        // so destroy in place; ignore errors during teardown.
-        for slot in &self.slots {
-            let _ = self.drm.destroy_framebuffer(slot.fb);
-            let _ = self.drm.destroy_dumb_buffer(slot.buf);
-        }
+        let outputs = std::mem::take(&mut self.outputs);
+        Self::destroy_outputs(&self.drm, outputs);
     }
 }
 
-fn find_connected_output(
+struct ProbedConnector {
+    connector: connector::Info,
+    mode: Mode,
+}
+
+struct ProbedLayout {
+    resources: smithay::reexports::drm::control::ResourceHandles,
+    plan: DisplayLayoutPlan,
+    by_id: HashMap<u32, ProbedConnector>,
+}
+
+fn probe_connected_layout(
     drm: &DrmDeviceFd,
-) -> Result<(connector::Handle, crtc::Handle, Mode), String> {
+    arrangement: DisplayArrangement,
+    force_probe: bool,
+) -> Result<ProbedLayout, String> {
     let resources = drm
         .resource_handles()
         .map_err(|e| format!("failed to read DRM resource handles: {e}"))?;
-    let wanted = std::env::var("HYPEROS_DRM_OUTPUT").ok();
+    let primary_hint = std::env::var("HYPEROS_DRM_OUTPUT").ok();
 
-    let mut chosen_conn = None;
+    let mut descriptors = Vec::new();
+    let mut by_id = HashMap::new();
     let mut available_names = Vec::new();
-    for &handle in resources.connectors() {
-        let Ok(info) = drm.get_connector(handle, false) else {
+
+    for (idx, &handle) in resources.connectors().iter().enumerate() {
+        let Ok(info) = drm.get_connector(handle, force_probe) else {
             continue;
         };
         let name = format!("{}-{}", info.interface().as_str(), info.interface_id());
         let connected = info.state() == connector::State::Connected && !info.modes().is_empty();
         available_names.push(format!("{name} (connected={connected})"));
-
-        if let Some(ref target) = wanted {
-            if &name == target && connected {
-                chosen_conn = Some(info);
-                break;
-            }
-        } else if connected {
-            chosen_conn = Some(info);
-            break;
+        if !connected {
+            continue;
         }
+        let preferred_mode = info
+            .modes()
+            .iter()
+            .find(|m| m.mode_type().contains(ModeTypeFlags::PREFERRED))
+            .copied();
+        let Some(mode) = preferred_mode.or_else(|| info.modes().first().copied()) else {
+            continue;
+        };
+        let (mode_w, mode_h) = mode.size();
+        let id = idx as u32;
+        descriptors.push(ConnectorDescriptor {
+            id,
+            name,
+            width: u32::from(mode_w),
+            height: u32::from(mode_h),
+            preferred: preferred_mode.is_some(),
+        });
+        by_id.insert(
+            id,
+            ProbedConnector {
+                connector: info,
+                mode,
+            },
+        );
     }
 
-    let conn = chosen_conn.ok_or_else(|| {
-        format!(
-            "no connected DRM output matching {:?} (found: [{}])",
-            wanted,
-            available_names.join(", ")
-        )
-    })?;
+    let plan =
+        plan_display_layout(&descriptors, primary_hint.as_deref(), arrangement).map_err(|e| {
+            format!(
+                "{e} (primary_hint={:?}, found: [{}])",
+                primary_hint,
+                available_names.join(", ")
+            )
+        })?;
 
-    let mode = conn
-        .modes()
-        .iter()
-        .find(|m| m.mode_type().contains(ModeTypeFlags::PREFERRED))
-        .copied()
-        .or_else(|| conn.modes().first().copied())
-        .ok_or_else(|| "selected DRM connector exposes no display modes".to_string())?;
+    Ok(ProbedLayout {
+        resources,
+        plan,
+        by_id,
+    })
+}
 
-    let crtc = resolve_crtc_for_connector(drm, &resources, &conn)?;
-    Ok((conn.handle(), crtc, mode))
+fn allocate_planned_outputs(
+    drm: &DrmDeviceFd,
+    probed: &ProbedLayout,
+) -> Result<Vec<KmsOutput>, String> {
+    let mut used_crtcs: Vec<crtc::Handle> = Vec::new();
+    let mut outputs: Vec<KmsOutput> = Vec::new();
+
+    for planned in &probed.plan.outputs {
+        let Some(entry) = probed.by_id.get(&planned.id) else {
+            continue;
+        };
+        let crtc =
+            match resolve_crtc_for_connector(drm, &probed.resources, &entry.connector, &used_crtcs)
+            {
+                Ok(c) => c,
+                Err(err) => {
+                    // If secondary outputs exhaust CRTCs, keep already-allocated primary outputs.
+                    if !outputs.is_empty() {
+                        eprintln!(
+                            "desktop-shell: skipping secondary output {} (no free CRTC): {err}",
+                            planned.name
+                        );
+                        continue;
+                    }
+                    KmsDisplay::destroy_outputs(drm, outputs);
+                    return Err(err);
+                }
+            };
+        let slots = match allocate_double_buffers(drm, planned.width, planned.height) {
+            Ok(s) => s,
+            Err(err) => {
+                KmsDisplay::destroy_outputs(drm, outputs);
+                return Err(err);
+            }
+        };
+        used_crtcs.push(crtc);
+        outputs.push(KmsOutput {
+            name: planned.name.clone(),
+            connector: entry.connector.handle(),
+            crtc,
+            mode: entry.mode,
+            x: planned.x,
+            y: planned.y,
+            width: planned.width,
+            height: planned.height,
+            slots,
+            front_idx: 0,
+            needs_modeset: true,
+        });
+    }
+
+    if outputs.is_empty() {
+        return Err("failed to allocate any DRM scanout output".to_string());
+    }
+    Ok(outputs)
+}
+
+fn probe_and_allocate_outputs(
+    drm: &DrmDeviceFd,
+    arrangement: DisplayArrangement,
+    force_probe: bool,
+) -> Result<(DisplayLayoutPlan, Vec<KmsOutput>), String> {
+    let probed = probe_connected_layout(drm, arrangement, force_probe)?;
+    let outputs = allocate_planned_outputs(drm, &probed)?;
+    Ok((probed.plan, outputs))
 }
 
 fn resolve_crtc_for_connector(
     drm: &DrmDeviceFd,
     resources: &smithay::reexports::drm::control::ResourceHandles,
     conn: &connector::Info,
+    used_crtcs: &[crtc::Handle],
 ) -> Result<crtc::Handle, String> {
     if let Some(enc_handle) = conn.current_encoder() {
         if let Ok(enc) = drm.get_encoder(enc_handle) {
             if let Some(crtc) = enc.crtc() {
-                return Ok(crtc);
+                if !used_crtcs.contains(&crtc) {
+                    return Ok(crtc);
+                }
             }
         }
     }
@@ -404,7 +580,7 @@ fn resolve_crtc_for_connector(
             if let Some(crtc) = resources
                 .filter_crtcs(enc.possible_crtcs())
                 .into_iter()
-                .next()
+                .find(|c| !used_crtcs.contains(c))
             {
                 return Ok(crtc);
             }
@@ -412,9 +588,10 @@ fn resolve_crtc_for_connector(
     }
     resources
         .crtcs()
-        .first()
+        .iter()
         .copied()
-        .ok_or_else(|| "no DRM CRTC available for connector".to_string())
+        .find(|c| !used_crtcs.contains(c))
+        .ok_or_else(|| "no free DRM CRTC available for connector".to_string())
 }
 
 fn allocate_double_buffers(
@@ -446,7 +623,7 @@ fn create_dumb_slot(drm: &DrmDeviceFd, width: u32, height: u32) -> Result<DumbSl
     }
 }
 
-/// Slint `Platform` backed by a persistent `MinimalSoftwareWindow` sized to the DRM mode.
+/// Slint `Platform` backed by a persistent `MinimalSoftwareWindow` sized to the DRM canvas.
 struct KmsSlintPlatform {
     window: Rc<MinimalSoftwareWindow>,
     start: Instant,
@@ -488,12 +665,13 @@ pub struct KmsSession {
 }
 
 impl KmsSession {
-    /// Open the seat session and primary DRM connector, and install the Slint software platform.
+    /// Open the seat session and all connected DRM connectors, and install the Slint software platform.
     pub fn open_and_install_platform() -> Result<Self, String> {
         let mut session = SessionManager::open()?;
         let display = KmsDisplay::open(&mut session)?;
+        let (canvas_w, canvas_h) = display.canvas_size();
         let window = MinimalSoftwareWindow::new(RepaintBufferType::ReusedBuffer);
-        window.set_size(PhysicalSize::new(display.width, display.height));
+        window.set_size(PhysicalSize::new(canvas_w, canvas_h));
 
         slint::platform::set_platform(Box::new(KmsSlintPlatform {
             window: Rc::clone(&window),
@@ -508,21 +686,23 @@ impl KmsSession {
         })
     }
 
-    /// Physical display width and height in pixels.
+    /// Physical combined display canvas width and height in pixels.
     pub fn size(&self) -> (u32, u32) {
-        (self.display.width, self.display.height)
+        self.display.canvas_size()
     }
 
-    /// Run the `calloop` event loop driving DRM scanout, `libinput`, seat switching,
-    /// Slint animations/timers, Wayland client dispatch, and periodic telemetry refresh.
+    /// Run the `calloop` event loop driving multi-monitor DRM scanout, live udev hotplug,
+    /// `libinput`, seat switching, Slint animations/timers, Wayland client dispatch, and telemetry.
     pub fn run_event_loop(
         self,
         mut on_super_key: impl FnMut() + 'static,
         mut on_tick: impl FnMut(Instant) + 'static,
         mut on_telemetry: impl FnMut() + 'static,
+        mut on_resize: impl FnMut(u32, u32) + 'static,
     ) -> Result<(), String> {
-        let width = self.display.width as usize;
-        let height = self.display.height as usize;
+        let (init_w, init_h) = self.display.canvas_size();
+        let mut width = init_w as usize;
+        let mut height = init_h as usize;
 
         let mut libinput_ctx = Libinput::new_with_udev(self.session.libinput_interface());
         libinput_ctx
@@ -548,6 +728,8 @@ impl KmsSession {
         #[cfg(all(feature = "kms-direct", not(feature = "kms")))]
         let session_rc = Rc::new(RefCell::new(self.session));
         let display_rc = Rc::new(RefCell::new(self.display));
+        let canvas_dims = Rc::new(RefCell::new((width, height)));
+        let hotplug_pending = Rc::new(RefCell::new(false));
 
         #[cfg(feature = "kms")]
         if let Some(notifier) = session_rc.borrow_mut().take_notifier() {
@@ -571,10 +753,19 @@ impl KmsSession {
                 .map_err(|e| format!("failed to register libseat notifier: {e}"))?;
         }
 
-        // Ignore udev hotplug events cleanly for now; keep source registered for kernel udev socket.
-        handle
-            .insert_source(udev_backend, |_event, _, _| {})
-            .map_err(|e| format!("failed to register udev source: {e}"))?;
+        // Trigger multi-monitor connector reconciliation on udev DRM hotplug events.
+        {
+            let hp = Rc::clone(&hotplug_pending);
+            handle
+                .insert_source(udev_backend, move |event, _, _| match event {
+                    UdevEvent::Added { .. }
+                    | UdevEvent::Changed { .. }
+                    | UdevEvent::Removed { .. } => {
+                        *hp.borrow_mut() = true;
+                    }
+                })
+                .map_err(|e| format!("failed to register udev source: {e}"))?;
+        }
 
         let cursor_pos = Rc::new(RefCell::new(LogicalPosition::new(
             width as f32 / 2.0,
@@ -589,14 +780,16 @@ impl KmsSession {
             let dirty_rc = Rc::clone(&cursor_dirty);
             let mods_rc = Rc::clone(&modifiers);
             let sess = Rc::clone(&session_rc);
+            let dims_rc = Rc::clone(&canvas_dims);
             let _keep_li = libinput_ctrl;
 
             handle
                 .insert_source(libinput_backend, move |event, _, _| {
+                    let (cur_w, cur_h) = *dims_rc.borrow();
                     handle_libinput_event(
                         event,
-                        width as f32,
-                        height as f32,
+                        cur_w as f32,
+                        cur_h as f32,
                         &win,
                         &pos_rc,
                         &dirty_rc,
@@ -636,6 +829,35 @@ impl KmsSession {
         self.window.request_redraw();
 
         loop {
+            if hotplug_pending.replace(false) {
+                match display_rc.borrow_mut().reconcile_hotplug() {
+                    Ok(outcome) => {
+                        if let Some((new_w, new_h)) = outcome.new_canvas_size {
+                            width = new_w as usize;
+                            height = new_h as usize;
+                            *canvas_dims.borrow_mut() = (width, height);
+                            slint_fb.resize(width * height, Xrgb8888Pixel::background());
+                            present_fb.resize(width * height, Xrgb8888Pixel::background());
+                            {
+                                let mut cp = cursor_pos.borrow_mut();
+                                cp.x = cp.x.clamp(0.0, (width as f32 - 1.0).max(0.0));
+                                cp.y = cp.y.clamp(0.0, (height as f32 - 1.0).max(0.0));
+                            }
+                            self.window.set_size(PhysicalSize::new(new_w, new_h));
+                            on_resize(new_w, new_h);
+                            *cursor_dirty.borrow_mut() = true;
+                            self.window.request_redraw();
+                        } else if outcome.outputs_changed {
+                            *cursor_dirty.borrow_mut() = true;
+                            self.window.request_redraw();
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("desktop-shell: DRM hotplug reconciliation failed: {err}");
+                    }
+                }
+            }
+
             slint::platform::update_timers_and_animations();
 
             let redrawn = self.window.draw_if_needed(|renderer| {

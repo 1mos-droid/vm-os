@@ -6,8 +6,11 @@ import json
 import os
 from pathlib import Path
 import shutil
+import socket
+import struct
 import subprocess
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -422,6 +425,218 @@ print(json.dumps({'jsonrpc': '2.0', 'id': req['id'], 'result': res}))
         )
         self.assertNotEqual(tampered.returncode, 0)
         self.assertIn('signature verification failed', tampered.stderr)
+
+    @unittest.skipUnless(
+        shutil.which('gcc') and shutil.which('openssl') and shutil.which('jq'),
+        'gcc, openssl, and jq are needed for hyperos-tpm-nv and UKI verification tests',
+    )
+    def test_hyperos_tpm_nv_counter_and_uki_verification(self):
+        # Verify UKI dry-run output in build-verity-ab.sh
+        uki_plan = subprocess.run(
+            [REPO / 'scripts/build-verity-ab.sh', '--dry-run', '--build-uki', '--security-version', '5'],
+            capture_output=True, text=True, check=True,
+        )
+        self.assertIn('uki_build:        enabled', uki_plan.stdout)
+        self.assertIn('hyperos-slot-a.efi', uki_plan.stdout)
+
+        # Compile zero-dependency C99 hyperos-tpm-nv utility with strict warnings
+        tpm_src = REPO / 'kernel-buildroot/package/hyperos-tpm-nv/src/hyperos-tpm-nv.c'
+        tpm_bin = self.root / 'hyperos-tpm-nv'
+        subprocess.run(
+            ['gcc', '-std=c99', '-O2', '-Wall', '-Wextra', '-Werror', str(tpm_src), '-o', str(tpm_bin)],
+            check=True,
+        )
+
+        # In-process mock TPM 2.0 TCG wire-protocol responder over AF_UNIX
+        sock_path = self.root / 'mock-tpm.sock'
+        state = {'defined': False, 'written': False, 'attrs': 0, 'index': 0, 'counter': 0}
+        stop_evt = threading.Event()
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(str(sock_path))
+        srv.listen(8)
+        srv.settimeout(0.1)
+
+        def handle_tpm_cmd(cmd: bytes) -> bytes:
+            _tag, _size, cc = struct.unpack('>HII', cmd[:10])
+            if cc == 0x00000169:  # TPM_CC_NV_READ_PUBLIC
+                (idx,) = struct.unpack('>I', cmd[10:14])
+                if not state['defined'] or state['index'] != idx:
+                    return struct.pack('>HII', 0x8001, 10, 0x0000018B)  # TPM_RC_HANDLE
+                attrs = state['attrs'] | ((1 << 29) if state['written'] else 0)
+                # nv_pub layout: idx(4) nameAlg(2) attrs(4) policySize(2)=0 dataSize(2)=8 -> 14 bytes
+                nv_pub = struct.pack('>IHIHH', idx, 0x000B, attrs, 0, 8)
+                body = struct.pack('>H', len(nv_pub)) + nv_pub + struct.pack('>H', 0)
+                return struct.pack('>HII', 0x8001, 10 + len(body), 0) + body
+            if cc == 0x0000012A:  # TPM_CC_NV_DEFINE_SPACE
+                if state['defined']:
+                    return struct.pack('>HII', 0x8001, 10, 0x0000014C)  # TPM_RC_NV_DEFINED
+                # header(10) + authHandle(4) + pwSession(13) + emptyAuth(2) + pubSize(2) = offset 31
+                idx, _alg, attrs, _pol, _dsize = struct.unpack('>IHIHH', cmd[31:45])
+                state['defined'] = True
+                state['written'] = False
+                state['index'] = idx
+                state['attrs'] = attrs
+                state['counter'] = 0
+                return struct.pack('>HII', 0x8002, 10, 0)
+            if cc == 0x00000134:  # TPM_CC_NV_INCREMENT
+                (idx,) = struct.unpack('>I', cmd[14:18])
+                if not state['defined'] or state['index'] != idx:
+                    return struct.pack('>HII', 0x8001, 10, 0x0000018B)
+                state['written'] = True
+                state['counter'] += 1
+                return struct.pack('>HII', 0x8002, 10, 0)
+            if cc == 0x0000014E:  # TPM_CC_NV_READ
+                (idx,) = struct.unpack('>I', cmd[14:18])
+                if not state['defined'] or state['index'] != idx:
+                    return struct.pack('>HII', 0x8001, 10, 0x0000018B)
+                if not state['written']:
+                    return struct.pack('>HII', 0x8001, 10, 0x0000014A)  # TPM_RC_NV_UNINITIALIZED
+                payload = struct.pack('>IHQ', 10, 8, state['counter'])
+                return struct.pack('>HII', 0x8002, 10 + len(payload), 0) + payload
+            return struct.pack('>HII', 0x8001, 10, 0x00000143)  # TPM_RC_COMMAND_CODE
+
+        def serve():
+            while not stop_evt.is_set():
+                try:
+                    conn, _ = srv.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                with conn:
+                    hdr = b''
+                    while len(hdr) < 10:
+                        chunk = conn.recv(10 - len(hdr))
+                        if not chunk:
+                            break
+                        hdr += chunk
+                    if len(hdr) < 10:
+                        continue
+                    _, cmd_size, _ = struct.unpack('>HII', hdr)
+                    rest = b''
+                    while len(rest) < cmd_size - 10:
+                        chunk = conn.recv(cmd_size - 10 - len(rest))
+                        if not chunk:
+                            break
+                        rest += chunk
+                    conn.sendall(handle_tpm_cmd(hdr + rest))
+
+        thr = threading.Thread(target=serve, daemon=True)
+        thr.start()
+        try:
+            # 1. Probe undefined -> init-counter -> probe defined -> increment -> reject rollback & huge jump
+            p0 = subprocess.run(
+                [str(tpm_bin), 'probe', '--socket', str(sock_path)],
+                capture_output=True, text=True, check=True,
+            )
+            self.assertIn('defined=no', p0.stdout)
+
+            init1 = subprocess.run(
+                [str(tpm_bin), 'init-counter', '--socket', str(sock_path)],
+                capture_output=True, text=True, check=True,
+            )
+            self.assertEqual(init1.stdout.strip(), '1')
+
+            p1 = subprocess.run(
+                [str(tpm_bin), 'probe', '--socket', str(sock_path)],
+                capture_output=True, text=True, check=True,
+            )
+            self.assertIn('defined=yes counter=yes written=yes size=8', p1.stdout)
+
+            # Idempotent second init keeps counter=1
+            init2 = subprocess.run(
+                [str(tpm_bin), 'init-counter', '--socket', str(sock_path)],
+                capture_output=True, text=True, check=True,
+            )
+            self.assertEqual(init2.stdout.strip(), '1')
+
+            inc = subprocess.run(
+                [str(tpm_bin), 'increment-counter', '--socket', str(sock_path), '--target', '5'],
+                capture_output=True, text=True, check=True,
+            )
+            self.assertEqual(inc.stdout.strip(), '5')
+
+            rd = subprocess.run(
+                [str(tpm_bin), 'read-counter', '--socket', str(sock_path)],
+                capture_output=True, text=True, check=True,
+            )
+            self.assertEqual(rd.stdout.strip(), '5')
+
+            # Rollback refusal and excessive jump refusal
+            rb = subprocess.run(
+                [str(tpm_bin), 'increment-counter', '--socket', str(sock_path), '--target', '3'],
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(rb.returncode, 0)
+            jump = subprocess.run(
+                [str(tpm_bin), 'increment-counter', '--socket', str(sock_path), '--target', '100'],
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(jump.returncode, 0)
+
+            # 2. Verify hyperos-update honors TPM NV counter=5 over disk policy=1, plus UKI digest check
+            updater = REPO / 'kernel-buildroot/rootfs-overlay/usr/sbin/hyperos-update'
+            bundle = self.root / 'uki-bundle'
+            bundle.mkdir()
+            root_bytes = b'erofs-verity-fixture' * 16
+            kernel_bytes = b'bzImage-fixture'
+            initrd_bytes = b'initramfs-fixture'
+            uki_bytes = b'MZ-hyperos-slot-a-uki-fixture'
+            (bundle / 'rootfs-verity.img').write_bytes(root_bytes)
+            (bundle / 'bzImage').write_bytes(kernel_bytes)
+            (bundle / 'initramfs.cpio.zst').write_bytes(initrd_bytes)
+            (bundle / 'hyperos-slot-a.efi').write_bytes(uki_bytes)
+
+            def write_manifest_sv(sv: int):
+                doc = {
+                    'version': f'0.{sv}.0',
+                    'security_version': sv,
+                    'arch': 'x86_64',
+                    'root_image': {
+                        'file': 'rootfs-verity.img',
+                        'sha256': hashlib.sha256(root_bytes).hexdigest(),
+                        'size_bytes': len(root_bytes),
+                    },
+                    'verity': {'algorithm': 'sha256', 'root_hash': 'b' * 64, 'hash_offset': 4096},
+                    'kernel': {'file': 'bzImage', 'sha256': hashlib.sha256(kernel_bytes).hexdigest()},
+                    'initramfs': {'file': 'initramfs.cpio.zst', 'sha256': hashlib.sha256(initrd_bytes).hexdigest()},
+                    'uki': {'file': 'hyperos-slot-a.efi', 'sha256': hashlib.sha256(uki_bytes).hexdigest()},
+                }
+                (bundle / 'update-manifest.json').write_text(json.dumps(doc, indent=2) + '\n')
+
+            policy_low = self.root / 'policy-low.json'
+            policy_low.write_text(json.dumps({'schema_version': 1, 'min_security_version': 1}))
+            env = dict(os.environ, HYPEROS_TPM_NV_BIN=str(tpm_bin), HYPEROS_TPM_NV_SOCKET=str(sock_path))
+
+            # security_version=4 < hardware TPM NV counter=5 must be blocked even though disk policy=1
+            write_manifest_sv(4)
+            blocked = subprocess.run(
+                [updater, 'verify-bundle', '--policy-file', str(policy_low), str(bundle)],
+                capture_output=True, text=True, env=env,
+            )
+            self.assertNotEqual(blocked.returncode, 0)
+            self.assertIn('anti-rollback violation', blocked.stderr)
+
+            # security_version=5 == hardware TPM NV counter=5 passes with valid UKI
+            write_manifest_sv(5)
+            passed = subprocess.run(
+                [updater, 'verify-bundle', '--policy-file', str(policy_low), str(bundle)],
+                capture_output=True, text=True, env=env, check=True,
+            )
+            self.assertIn('bundle verified', passed.stdout)
+
+            # Tampering with UKI binary fails digest verification
+            (bundle / 'hyperos-slot-a.efi').write_bytes(b'TAMPERED-UKI')
+            bad_uki = subprocess.run(
+                [updater, 'verify-bundle', '--policy-file', str(policy_low), str(bundle)],
+                capture_output=True, text=True, env=env,
+            )
+            self.assertNotEqual(bad_uki.returncode, 0)
+            self.assertIn('UKI SHA-256 mismatch', bad_uki.stderr)
+        finally:
+            stop_evt.set()
+            srv.close()
+            thr.join(timeout=2)
 
 
 if __name__ == '__main__':
