@@ -29,7 +29,8 @@ Usage: hyperos-update <command> [options] [args]
 
 Commands:
   status                          Show A/B slot, boot mode, dm-verity, and rollback epoch
-  tpm-status                      Show TPM 2.0 device, SHA-256 PCR bank, and rollback policy
+  tpm-status                      Show TPM 2.0 device, SHA-256 PCR bank, NV counter, and policy
+  tpm-nv-init                     Provision hardware TPM 2.0 NV anti-rollback counter (0x01400001)
   verify-bundle [opts] <dir>      Verify bundle digests, Ed25519 signature, and anti-rollback floor
   apply [opts] <bundle-dir>       Verify and install an A/B update bundle into the inactive slot
   confirm-boot                    Mark the currently booted pending slot healthy & raise floor
@@ -217,6 +218,42 @@ FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF)
     esac
 }
 
+TPM_NV_BIN="/usr/sbin/hyperos-tpm-nv"
+TPM_NV_INDEX="0x01400001"
+
+read_tpm_nv_counter() {
+    allow_test_override=${1:-0}
+    bin="$TPM_NV_BIN"
+    sock=""
+    if [ "$allow_test_override" -eq 1 ]; then
+        if [ -n "${HYPEROS_TPM_NV_BIN:-}" ] && [ -x "$HYPEROS_TPM_NV_BIN" ]; then
+            bin="$HYPEROS_TPM_NV_BIN"
+        fi
+        sock="${HYPEROS_TPM_NV_SOCKET:-}"
+    fi
+    [ -x "$bin" ] || { echo "0"; return 0; }
+    if [ -n "$sock" ]; then
+        val=$("$bin" read-counter --socket "$sock" --index "$TPM_NV_INDEX" 2>/dev/null || echo "0")
+    elif [ -c /dev/tpmrm0 ]; then
+        val=$("$bin" read-counter --device /dev/tpmrm0 --index "$TPM_NV_INDEX" 2>/dev/null || echo "0")
+    else
+        val="0"
+    fi
+    case "$val" in
+        *[!0-9]*|'') echo "0" ;;
+        *) echo "$val" ;;
+    esac
+}
+
+advance_tpm_nv_counter() {
+    target_val=$1
+    [ -x "$TPM_NV_BIN" ] && [ -c /dev/tpmrm0 ] || return 0
+    cur_nv=$(read_tpm_nv_counter 0)
+    if [ "$cur_nv" -gt 0 ] && [ "$target_val" -gt "$cur_nv" ]; then
+        "$TPM_NV_BIN" increment-counter --device /dev/tpmrm0 --index "$TPM_NV_INDEX" --target "$target_val" >/dev/null
+    fi
+}
+
 read_policy_min_secver() {
     policy_path=$1
     if [ -r "$policy_path" ] && command -v jq >/dev/null 2>&1; then
@@ -237,11 +274,14 @@ write_policy_file() {
     pcr0=$(read_pcr_sha256 0)
     pcr4=$(read_pcr_sha256 4)
     pcr7=$(read_pcr_sha256 7)
+    nv_counter=$(read_tpm_nv_counter 0)
     policy_dir=$(dirname "$policy_path")
     mkdir -p "$policy_dir"
     tmp="${policy_path}.tmp.$$"
     jq -n \
         --argjson min_sec "$min_sec" \
+        --argjson nv_counter "$nv_counter" \
+        --arg nv_index "$TPM_NV_INDEX" \
         --arg slot "$confirmed_slot" \
         --arg pcr0 "$pcr0" \
         --arg pcr4 "$pcr4" \
@@ -250,6 +290,8 @@ write_policy_file() {
         '{
             schema_version: 1,
             min_security_version: $min_sec,
+            tpm_nv_index: $nv_index,
+            tpm_nv_counter: $nv_counter,
             last_confirmed_slot: $slot,
             tpm_pcr_sha256: { pcr0: $pcr0, pcr4: $pcr4, pcr7: $pcr7 },
             updated_at: $updated_at
@@ -266,6 +308,7 @@ verify_bundle_contents() {
     req_tpm=$4
     policy_file=$5
     esp_min_sec=${6:-0}
+    allow_test_tpm=${7:-0}
 
     [ -d "$bundle" ] || die "bundle directory not found: $bundle"
     manifest="$bundle/update-manifest.json"
@@ -321,9 +364,13 @@ verify_bundle_contents() {
     esac
 
     policy_min=$(read_policy_min_secver "$policy_file")
+    tpm_nv_min=$(read_tpm_nv_counter "$allow_test_tpm")
     floor=$policy_min
     if [ "$esp_min_sec" -gt "$floor" ]; then
         floor=$esp_min_sec
+    fi
+    if [ "$tpm_nv_min" -gt "$floor" ]; then
+        floor=$tpm_nv_min
     fi
     if [ "$sec_ver" -lt "$floor" ]; then
         die "anti-rollback violation: bundle security_version ($sec_ver) < policy minimum ($floor)"
@@ -343,6 +390,18 @@ verify_bundle_contents() {
     [ "$(sha256sum "$root_img" | awk '{print $1}')" = "$root_sha" ] || die "root image SHA-256 mismatch"
     [ "$(sha256sum "$kernel_img" | awk '{print $1}')" = "$kernel_sha" ] || die "kernel SHA-256 mismatch"
     [ "$(sha256sum "$initrd_img" | awk '{print $1}')" = "$initrd_sha" ] || die "initramfs SHA-256 mismatch"
+
+    uki_file=$(jq -r '.uki.file // ""' "$manifest")
+    if [ -n "$uki_file" ]; then
+        uki_sha=$(jq -er '.uki.sha256' "$manifest")
+        printf '%s' "$uki_sha" | grep -Eq '^[0-9a-f]{64}$' || die "invalid uki sha256"
+        printf '%s' "$uki_file" | grep -Eq '^[A-Za-z0-9._-]+$' || die "invalid uki filename: $uki_file"
+        uki_img="$bundle/$uki_file"
+        if [ ! -f "$uki_img" ] || [ -L "$uki_img" ]; then
+            die "missing or symlinked UKI image: $uki_img"
+        fi
+        [ "$(sha256sum "$uki_img" | awk '{print $1}')" = "$uki_sha" ] || die "UKI SHA-256 mismatch"
+    fi
 }
 
 cmd=${1:-status}
@@ -428,18 +487,37 @@ case "$cmd" in
         pcr0=$(read_pcr_sha256 0)
         pcr4=$(read_pcr_sha256 4)
         pcr7=$(read_pcr_sha256 7)
+        nv_val=$(read_tpm_nv_counter 1)
         echo "pcr0_sha256: ${pcr0:-unavailable}"
         echo "pcr4_sha256: ${pcr4:-unavailable}"
         echo "pcr7_sha256: ${pcr7:-unavailable}"
+        echo "tpm2_nv_index: $TPM_NV_INDEX"
+        if [ "$nv_val" -gt 0 ]; then
+            echo "tpm2_nv_counter: $nv_val"
+        else
+            echo "tpm2_nv_counter: uninitialized"
+        fi
         echo "release_pubkey: ${OPT_PUBKEY:-none}"
         echo "min_security_version: $(read_policy_min_secver "$OPT_POLICY_FILE")"
         check_tpm_requirements "$OPT_REQUIRE_TPM"
         exit 0
         ;;
+    tpm-nv-init)
+        require_persistent_root
+        [ -x "$TPM_NV_BIN" ] || die "missing $TPM_NV_BIN helper"
+        [ -c /dev/tpmrm0 ] || die "TPM 2.0 resource manager /dev/tpmrm0 unavailable"
+        nv_val=$("$TPM_NV_BIN" init-counter --device /dev/tpmrm0 --index "$TPM_NV_INDEX")
+        policy_min=$(read_policy_min_secver "$DEFAULT_POLICY_FILE")
+        if [ "$policy_min" -gt "$nv_val" ] 2>/dev/null; then
+            nv_val=$("$TPM_NV_BIN" increment-counter --device /dev/tpmrm0 --index "$TPM_NV_INDEX" --target "$policy_min")
+        fi
+        echo "hyperos-update: TPM 2.0 NV counter $TPM_NV_INDEX active at epoch $nv_val"
+        exit 0
+        ;;
     verify-bundle)
         parse_bundle_opts "$@"
         [ -n "$POSITIONAL_BUNDLE" ] || die "usage: hyperos-update verify-bundle [options] <bundle-dir>"
-        verify_bundle_contents "$POSITIONAL_BUNDLE" "$OPT_PUBKEY" "$OPT_REQUIRE_SIG" "$OPT_REQUIRE_TPM" "$OPT_POLICY_FILE" 0
+        verify_bundle_contents "$POSITIONAL_BUNDLE" "$OPT_PUBKEY" "$OPT_REQUIRE_SIG" "$OPT_REQUIRE_TPM" "$OPT_POLICY_FILE" 0 1
         echo "hyperos-update: bundle verified ($POSITIONAL_BUNDLE)"
         exit 0
         ;;
@@ -467,7 +545,12 @@ case "$cmd" in
         if [ "$policy_min" -gt "$min_sec" ] 2>/dev/null; then
             min_sec="$policy_min"
         fi
+        tpm_nv_min=$(read_tpm_nv_counter 0)
+        if [ "$tpm_nv_min" -gt "$min_sec" ] 2>/dev/null; then
+            min_sec="$tpm_nv_min"
+        fi
         if [ "$pending" = "$slot" ]; then
+            advance_tpm_nv_counter "$min_sec" || true
             write_ab_env_atomic "$esp_mnt" "$slot" "" "0" "$slot" "$va" "$vb" "$oa" "$ob" "$sa" "$sb" "$min_sec"
             write_policy_file "$DEFAULT_POLICY_FILE" "$min_sec" "$slot" || true
             echo "hyperos-update: confirmed slot '$slot' as active and last-good (min_security_version=$min_sec)"
@@ -494,6 +577,10 @@ case "$cmd" in
         policy_min=$(read_policy_min_secver "$DEFAULT_POLICY_FILE")
         if [ "$policy_min" -gt "$min_sec" ] 2>/dev/null; then
             min_sec="$policy_min"
+        fi
+        tpm_nv_min=$(read_tpm_nv_counter 0)
+        if [ "$tpm_nv_min" -gt "$min_sec" ] 2>/dev/null; then
+            min_sec="$tpm_nv_min"
         fi
         target_sec="$sa"
         [ "$target" = "b" ] && target_sec="$sb"

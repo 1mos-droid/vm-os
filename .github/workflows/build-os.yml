@@ -104,6 +104,7 @@ jobs:
           test -x output/target/usr/bin/crosvm
           test -s output/target/usr/share/policy/crosvm/common_device.policy
           test -x output/target/usr/bin/hyperos-vm
+          test -x output/target/usr/sbin/hyperos-tpm-nv
           test -x output/target/usr/sbin/nft || test -x output/target/sbin/nft
           test -x output/target/sbin/ip || test -x output/target/usr/sbin/ip
           test "$(readlink output/target/sbin/init)" = runit
@@ -164,9 +165,13 @@ jobs:
             output/images/bzImage
             output/images/rootfs.erofs
             output/images/initramfs.cpio.zst
+            output/images/boot-hybrid.img
+            output/images/grub-hybrid.img
+            output/images/data.btrfs
             output/images/efi-part/EFI/BOOT/BOOTX64.EFI
             output/target/usr/bin/vmm-daemon
             output/target/usr/bin/crosvm
+            output/target/usr/sbin/hyperos-tpm-nv
             output/.config
             output/build/linux-6.12.20/.config
 

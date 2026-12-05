@@ -18,6 +18,8 @@ SECURITY_VERSION="1"
 BUNDLE_SIGN_KEY=""
 SIGN_KEY=""
 SIGN_CERT=""
+BUILD_UKI=0
+EFI_STUB="/usr/lib/systemd/boot/efi/linuxx64.efi.stub"
 DRY_RUN=0
 
 SLOT_A_PARTUUID="48595045-0000-4000-8000-000000000002"
@@ -52,6 +54,8 @@ Options:
   --bundle-signing-key <PEM>  Optional Ed25519 private key to sign update-manifest.json.sig
   --sign-key <PEM>            Optional UEFI Secure Boot private key for sbsign (never stored in repo)
   --sign-cert <CRT>           Optional UEFI Secure Boot certificate for sbsign
+  --build-uki                 Build a UEFI Unified Kernel Image (EFI/Linux/hyperos-slot-a.efi)
+  --efi-stub <PATH>           Path to systemd-boot x86_64 EFI stub (default: ${EFI_STUB})
   --dry-run                   Validate arguments and print A/B build plan without writing disks
   -h, --help                  Show this help message
 EOF
@@ -66,6 +70,8 @@ while [ "$#" -gt 0 ]; do
         --bundle-signing-key) BUNDLE_SIGN_KEY=$2; shift 2 ;;
         --sign-key)           SIGN_KEY=$2; shift 2 ;;
         --sign-cert)          SIGN_CERT=$2; shift 2 ;;
+        --build-uki)          BUILD_UKI=1; shift ;;
+        --efi-stub)           EFI_STUB=$2; shift 2 ;;
         --dry-run)            DRY_RUN=1; shift ;;
         -h|--help)            usage; exit 0 ;;
         *)                    echo "ERROR: unknown argument: $1" >&2; usage >&2; exit 2 ;;
@@ -84,6 +90,10 @@ if [ -n "$SIGN_KEY" ] || [ -n "$SIGN_CERT" ]; then
 fi
 
 if [ "$DRY_RUN" -eq 1 ]; then
+    DRY_RUN_OUTPUTS="${OUT_DIR}/hyperos-ab.img, ${OUT_DIR}/update-bundle/update-manifest.json"
+    if [ "$BUILD_UKI" -eq 1 ]; then
+        DRY_RUN_OUTPUTS="${DRY_RUN_OUTPUTS}, ${OUT_DIR}/update-bundle/hyperos-slot-a.efi"
+    fi
     cat <<EOF
 [dry-run] HyperOS verified boot & A/B release plan (B5):
   images_dir:       ${IMAGES_DIR}
@@ -94,9 +104,10 @@ if [ "$DRY_RUN" -eq 1 ]; then
   slot_a_partuuid:  ${SLOT_A_PARTUUID} (512 MiB EROFS + dm-verity hash tree)
   slot_b_partuuid:  ${SLOT_B_PARTUUID} (512 MiB standby root slot)
   data_partuuid:    ${DATA_PARTUUID} (512 MiB expandable Btrfs, HYPEROS_DATA)
-  uefi_signing:     $([ -n "$SIGN_KEY" ] && echo "enabled (sbsign)" || echo "unsigned development build")
+  uki_build:        $([ "$BUILD_UKI" -eq 1 ] && echo "enabled (stub=${EFI_STUB})" || echo "disabled")
+  uefi_signing:     $([ -n "$SIGN_KEY" ] && echo "enabled (sbsign + sbverify)" || echo "unsigned development build")
   bundle_signing:   $([ -n "$BUNDLE_SIGN_KEY" ] && echo "enabled (Ed25519)" || echo "unsigned development bundle")
-  outputs:          ${OUT_DIR}/hyperos-ab.img, ${OUT_DIR}/update-bundle/update-manifest.json
+  outputs:          ${DRY_RUN_OUTPUTS}
 EOF
     exit 0
 fi
@@ -106,6 +117,11 @@ for tool in veritysetup genimage mkfs.vfat mcopy sha256sum truncate dd jq; do
 done
 if [ -n "$SIGN_KEY" ]; then
     command -v sbsign >/dev/null 2>&1 || { echo "ERROR: sbsign required when --sign-key is set" >&2; exit 1; }
+    command -v sbverify >/dev/null 2>&1 || { echo "ERROR: sbverify required when --sign-key is set" >&2; exit 1; }
+fi
+if [ "$BUILD_UKI" -eq 1 ]; then
+    command -v objcopy >/dev/null 2>&1 || { echo "ERROR: objcopy required when --build-uki is set" >&2; exit 1; }
+    [ -r "$EFI_STUB" ] || { echo "ERROR: unreadable EFI stub: $EFI_STUB" >&2; exit 1; }
 fi
 if [ -n "$BUNDLE_SIGN_KEY" ]; then
     command -v openssl >/dev/null 2>&1 || { echo "ERROR: openssl required when --bundle-signing-key is set" >&2; exit 1; }
@@ -141,17 +157,52 @@ VERITY_TOTAL=$(wc -c < "${WORK}/rootfs-verity.img")
 [ "$VERITY_TOTAL" -le $((512 * 1024 * 1024)) ] \
     || { echo "ERROR: rootfs + verity tree (${VERITY_TOTAL} B) exceeds 512 MiB slot" >&2; exit 1; }
 
-# 2. Prepare signed or development UEFI bootloader and A/B GRUB configuration + 1024B grubenv.
-mkdir -p "${WORK}/esp/EFI/BOOT" "${WORK}/esp/boot/grub" "${WORK}/esp/boot/slot-a" "${WORK}/esp/boot/slot-b"
+# 2. Prepare signed or development UEFI bootloader, optional UKI, and A/B GRUB configuration + 1024B grubenv.
+mkdir -p "${WORK}/esp/EFI/BOOT" "${WORK}/esp/EFI/Linux" "${WORK}/esp/boot/grub" "${WORK}/esp/boot/slot-a" "${WORK}/esp/boot/slot-b"
 if [ -n "$SIGN_KEY" ]; then
     sbsign --key "$SIGN_KEY" --cert "$SIGN_CERT" \
         --output "${WORK}/esp/EFI/BOOT/BOOTX64.EFI" \
         "${IMAGES_DIR}/efi-part/EFI/BOOT/BOOTX64.EFI"
+    sbverify --cert "$SIGN_CERT" "${WORK}/esp/EFI/BOOT/BOOTX64.EFI" >/dev/null
 else
     cp "${IMAGES_DIR}/efi-part/EFI/BOOT/BOOTX64.EFI" "${WORK}/esp/EFI/BOOT/BOOTX64.EFI"
 fi
 cp "${IMAGES_DIR}/bzImage" "${WORK}/esp/boot/slot-a/bzImage"
 cp "${IMAGES_DIR}/initramfs.cpio.zst" "${WORK}/esp/boot/slot-a/initramfs.cpio.zst"
+
+UKI_GENIMAGE_LINE=""
+UKI_SHA=""
+if [ "$BUILD_UKI" -eq 1 ]; then
+    cat > "${WORK}/os-release.txt" <<EOF
+NAME="HyperOS"
+ID=hyperos
+VERSION_ID="${VERSION}"
+PRETTY_NAME="HyperOS ${VERSION} (Verified Slot A)"
+EOF
+    printf '%s' \
+        "hyperos.mode=persistent hyperos.slot=a hyperos.root_partuuid=${SLOT_A_PARTUUID} hyperos.verity_root_hash=${ROOT_HASH} hyperos.verity_hash_offset=${ALIGNED_DATA} hyperos.data_label=HYPEROS_DATA rootwait console=tty0 console=ttyS0,115200" \
+        > "${WORK}/uki-cmdline.txt"
+    LINUX_VMA=$((0x2000000))
+    BZ_SIZE=$(wc -c < "${IMAGES_DIR}/bzImage")
+    INITRD_VMA=$(( (LINUX_VMA + BZ_SIZE + 0xFFFFF) / 0x100000 * 0x100000 ))
+    objcopy \
+        --add-section .osrel="${WORK}/os-release.txt" --change-section-vma .osrel=0x20000 \
+        --add-section .cmdline="${WORK}/uki-cmdline.txt" --change-section-vma .cmdline=0x30000 \
+        --add-section .linux="${IMAGES_DIR}/bzImage" --change-section-vma .linux="$(printf '0x%x' "$LINUX_VMA")" \
+        --add-section .initrd="${IMAGES_DIR}/initramfs.cpio.zst" --change-section-vma .initrd="$(printf '0x%x' "$INITRD_VMA")" \
+        "$EFI_STUB" "${WORK}/hyperos-slot-a.unsigned.efi"
+    if [ -n "$SIGN_KEY" ]; then
+        sbsign --key "$SIGN_KEY" --cert "$SIGN_CERT" \
+            --output "${WORK}/esp/EFI/Linux/hyperos-slot-a.efi" \
+            "${WORK}/hyperos-slot-a.unsigned.efi"
+        sbverify --cert "$SIGN_CERT" "${WORK}/esp/EFI/Linux/hyperos-slot-a.efi" >/dev/null
+    else
+        cp "${WORK}/hyperos-slot-a.unsigned.efi" "${WORK}/esp/EFI/Linux/hyperos-slot-a.efi"
+    fi
+    cp "${WORK}/esp/EFI/Linux/hyperos-slot-a.efi" "${OUT_DIR}/update-bundle/hyperos-slot-a.efi"
+    UKI_SHA=$(sha256sum "${OUT_DIR}/update-bundle/hyperos-slot-a.efi" | awk '{print $1}')
+    UKI_GENIMAGE_LINE='        file EFI/Linux/hyperos-slot-a.efi { image = "esp/EFI/Linux/hyperos-slot-a.efi" }'
+fi
 
 write_grubenv_1024 "${WORK}/esp/EFI/BOOT/grubenv" \
     "active_slot=a" \
@@ -275,6 +326,7 @@ jq -n \
     --argjson hash_offset "$ALIGNED_DATA" \
     --arg kernel_sha "$KERNEL_SHA" \
     --arg initrd_sha "$INITRD_SHA" \
+    --arg uki_sha "$UKI_SHA" \
     '{
         version: $ver,
         security_version: $sec_ver,
@@ -283,7 +335,8 @@ jq -n \
         verity: { algorithm: "sha256", root_hash: $verity_hash, hash_offset: $hash_offset },
         kernel: { file: "bzImage", sha256: $kernel_sha },
         initramfs: { file: "initramfs.cpio.zst", sha256: $initrd_sha }
-    }' > "${OUT_DIR}/update-bundle/update-manifest.json"
+    } + (if $uki_sha != "" then { uki: { file: "hyperos-slot-a.efi", sha256: $uki_sha } } else {} end)' \
+    > "${OUT_DIR}/update-bundle/update-manifest.json"
 
 if [ -n "$BUNDLE_SIGN_KEY" ]; then
     openssl pkeyutl -sign -inkey "$BUNDLE_SIGN_KEY" -rawin \
@@ -311,6 +364,7 @@ image efi-ab.vfat {
         file boot/grub/grub.cfg { image = "esp/boot/grub/grub.cfg" }
         file boot/slot-a/bzImage { image = "esp/boot/slot-a/bzImage" }
         file boot/slot-a/initramfs.cpio.zst { image = "esp/boot/slot-a/initramfs.cpio.zst" }
+${UKI_GENIMAGE_LINE}
     }
     size = 128M
 }
@@ -379,3 +433,6 @@ genimage \
 echo "Built verified A/B image: ${OUT_DIR}/hyperos-ab.img"
 echo "  dm-verity root hash:    ${ROOT_HASH}"
 echo "  update bundle:          ${OUT_DIR}/update-bundle/"
+if [ "$BUILD_UKI" -eq 1 ]; then
+    echo "  UEFI UKI:               ${OUT_DIR}/update-bundle/hyperos-slot-a.efi (sha256=${UKI_SHA})"
+fi

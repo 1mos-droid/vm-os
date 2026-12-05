@@ -1118,7 +1118,19 @@ fn run_kms_shell(
         }
     };
 
-    kms_session.run_event_loop(on_super_key, on_tick, on_telemetry)?;
+    let on_resize = {
+        let ui_weak = ui.as_weak();
+        let rt = Rc::clone(&rt);
+        move |w: u32, h: u32| {
+            let mut st = rt.borrow_mut();
+            st.compositor.resize_output(w as i32, h as i32);
+            if let Some(ui) = ui_weak.upgrade() {
+                sync_shell_ui(&ui, &mut st);
+            }
+        }
+    };
+
+    kms_session.run_event_loop(on_super_key, on_tick, on_telemetry, on_resize)?;
     Ok(())
 }
 
